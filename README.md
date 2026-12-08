@@ -1,4 +1,12 @@
 # SummerCart64 - a fully open source N64 flashcart
+
+> **This is an unofficial fork** (branch `usb245-streaming`, based on SummerCart64 v2.20.2).
+> It adds two FPGA changes and a video-streaming demo; see [`sw/usb245/README.md`](sw/usb245/README.md):
+> - USB DMA can write SDRAM while the N64 reads the cart (stock blocks it).
+> - An optional 60 MHz synchronous 245 FIFO USB link (27 MB/s write).
+> - `sc64stream`: video from a computer to the N64 at 60 fps (640x240 / 480i, 16- and 32-bit) with audio.
+>
+> Experimental. For the real SummerCart64, see [Polprzewodnikowy/SummerCart64](https://github.com/Polprzewodnikowy/SummerCart64).
 [<img src="assets/sc64_logo.svg" />](assets/sc64_logo.svg)
 
 **For non-technical description of the SummerCart64, please head to the https://summercart64.dev website!**

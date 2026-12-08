@@ -5,3 +5,13 @@
 **/*.zip
 
 !**/.vscode/tasks.json
+
+# fork: Icarus Verilog outputs and scratch in fw/sim, usb245 build outputs
+/fw/sim/tb_ft245
+/fw/sim/tb_usb
+/fw/sim/tbx
+/fw/sim/*_flat.sv
+/fw/sim/tb_parse.sv
+/sw/usb245/build/
+/sw/usb245/*.z64
+**/__pycache__/

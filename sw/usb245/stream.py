@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Stream a video to the N64 through the SummerCart64 (the sc64stream ROM must be running).
+
+    stream.py INPUT [--wide] [--fps N] [--loop]      INPUT: any ffmpeg input (file, URL, "testsrc")
+    --wide   640x240 instead of 320x240 (the N64 shows ~30-50 fps there: one frame is 21 ms on the bus)
+
+Frames are letterboxed to 4:3, converted to RGBA5551 and written to SDRAM slot seq % 4, then the header (see main.c).
+The ROM's log (FPS, JOY) is printed as it arrives.
+"""
+import argparse
+import re
+import struct
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+
+from sc64 import SC64
+
+HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
+AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
+
+
+def detect_crop(src):
+    """The picture area (W:H:X:Y) from ffmpeg cropdetect over 10 s a little way in; None if no borders / no file."""
+    if src == "testsrc" or not os.path.exists(src): return None
+    try:
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src],
+                                   capture_output=True, text=True, timeout=20).stdout.strip() or 0)
+        r = subprocess.run(["ffmpeg", "-ss", str(min(30, dur / 4)), "-i", src, "-t", "10", "-an",
+                            "-vf", "cropdetect=limit=24:round=2:reset=0", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=120)
+    except Exception:
+        return None
+    found = re.findall(r"crop=(\d+:\d+:\d+:\d+)", r.stderr)
+    if not found: return None
+    best = max(set(found), key=found.count)
+    full = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                           "-of", "csv=p=0:s=x", src], capture_output=True, text=True).stdout.strip()
+    cw, ch = best.split(":")[:2]
+    return None if f"{cw}x{ch}" == full else best
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("input")
+    ap.add_argument("--wide", action="store_true")
+    ap.add_argument("--fps", type=float, default=None,
+                    help="output rate (default the N64's NTSC VI rate, so the Mac's clock matches the vblanks: 59.826 "
+                         "for 240p, 59.94 fields for 480i)")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--rgb16", action="store_true", help="16-bit frames (41 fps at 320x240) instead of 8-bit + palette")
+    ap.add_argument("--tiles", action="store_true", help="16-bit, only the changed 16x8 tiles (exact; for 640x240 at 60 fps)")
+    ap.add_argument("--rgb32", action="store_true",
+                    help="32-bit tiles (implies --tiles): RGBA8888, twice the bytes of 16-bit (the N64's DAC shows 7 bits "
+                         "per channel); --tol then counts 8-bit steps")
+    ap.add_argument("--rgb24", action="store_true",
+                    help="32-bit picture, sent as packed RGB (implies --rgb32): 25 %% less data, the N64's RSP expands it")
+    ap.add_argument("--yuv", action="store_true",
+                    help="32-bit picture, sent as YUV 4:2:0 (implies --rgb32): half the data of --rgb24, colour at "
+                         "half resolution both ways (as in nearly every video file); the N64's RSP converts it")
+    ap.add_argument("--yuv422", action="store_true",
+                    help="as --yuv but 4:2:2: colour at full vertical resolution, 2/3 of --rgb24 (for clean sources "
+                         "with sharp coloured edges)")
+    ap.add_argument("--interlaced", action="store_true",
+                    help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
+                         "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
+    ap.add_argument("--tol", type=int, default=0,
+                    help="tiles: a tile counts as unchanged if no channel moved more than this many 5-bit steps "
+                         "(0 = exact; 1 halves the tiles of a lossy recording: its encoder noise touches every tile)")
+    ap.add_argument("--crop", default="auto",
+                    help="auto (ffmpeg cropdetect: cut black borders, e.g. a capture with the game in one corner), "
+                         "none, or W:H:X:Y")
+    ap.add_argument("--ahead", type=int, default=3, choices=(1, 2, 3),
+                    help="tiles: frames the Mac may run ahead of the N64, also the N64's queue before vblank (latency "
+                         "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
+    ap.add_argument("--lock", type=float, default=None, metavar="MS",
+                    help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
+                         "(default 2 for progressive tiles; -1 = off; 480i untested)")
+    ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
+    a = ap.parse_args()
+    if a.interlaced: a.wide = a.tiles = True
+    if a.yuv422: a.yuv = True
+    if a.yuv and a.rgb24: ap.error("--yuv and --rgb24 are different wire formats: pick one")
+    if a.rgb24 or a.yuv: a.rgb32 = True
+    if a.rgb32: a.tiles = True
+    if a.fps is None: a.fps = 59.94 if a.interlaced else 59.826
+    # 480i: 3 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
+    # every other vblank), not one
+    if a.lock is None and a.tiles: a.lock = 3.0 if a.interlaced else 2.0
+    if a.lock is not None and (a.lock < 0 or not a.tiles): a.lock = None
+    w, h = (640, 240) if a.wide else (320, 240)
+    sh = 480 if a.interlaced else h      # source lines from ffmpeg
+    crop = a.crop
+    if crop == "auto":
+        crop = detect_crop(a.input)
+    fill = False
+    if crop and crop != "none":
+        cw, chh = (int(x) for x in crop.split(":")[:2])
+        fill = 0.9 <= cw / chh <= 1.5     # a 4:3 console picture (captures are often squashed): fill the screen
+        print(f"Mac: crop {crop}" + (" (filling 4:3)" if fill else ""), flush=True)
+        vf = f"crop={crop},"
+    else:
+        vf = ""
+    # 640x240 is a 4:3 picture with 2:1 pixels: scale to 640x480's shape, then squash the height
+    if fill:
+        vf += f"scale={w}:{sh}"
+    else:
+        vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease,"
+               f"pad={w}:{h * (2 if a.wide else 1)}:(ow-iw)/2:(oh-ih)/2" + (f",scale={w}:{h}" if a.wide and not a.interlaced else ""))
+    fps = a.fps
+    vf += f",fps={fps}"     # a constant rate: the Mac paces frames on its own clock (frame i at t0 + i / fps)
+    ci8 = not (a.rgb16 or a.tiles)
+    if ci8:   # a 256-colour palette per frame, dithered
+        vf += ",split[a][b];[a]palettegen=max_colors=256:stats_mode=single:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3"
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0)
+    src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
+          (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
+    # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
+    # ahead instead (held back by the frame queue) and the Mac sends on its clock
+    if a.input == "testsrc":     # a 440 Hz tone with the test pattern
+        src += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    ar, aw = os.pipe()
+    ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", *src,
+                           "-map", "0:v:0", "-vf", vf, "-pix_fmt", "pal8" if ci8 else "rgb24", "-f", "rawvideo", "pipe:1",
+                           "-map", "1:a:0" if a.input == "testsrc" else "0:a:0?", "-ar", "48000", "-ac", "2",
+                           "-f", "s16be", f"pipe:{aw}"], stdout=subprocess.PIPE, pass_fds=(aw,))
+    os.close(aw)
+    audio, lock = bytearray(), threading.Lock()
+
+    def audio_reader():
+        while True:
+            d = os.read(ar, 65536)
+            if not d: break
+            with lock: audio.extend(d)
+    threading.Thread(target=audio_reader, daemon=True).start()
+    c = SC64(a.port)
+    c.write(HDR + 0x10, struct.pack(">I", 0))
+    awr = 0
+
+    clock = [None]   # t0 of the Mac's clock (set at the first frame)
+
+    def take_audio():
+        """The ring writes for the audio due by now on the Mac's clock (ffmpeg runs ahead; the write position goes
+        out with the frame header, after them)."""
+        nonlocal awr
+        due = int((time.perf_counter() - clock[0]) * 48000 * 4) if clock[0] is not None else 0
+        with lock:
+            n = min(len(audio), max(0, due - awr)) & ~7
+            d = bytes(audio[:n]); del audio[:n]
+        out = []
+        while d:
+            off = awr % AUD_SIZE
+            part = d[:AUD_SIZE - off]
+            out.append((AUD_RING + off, part))
+            awr += len(part); d = d[len(part):]
+        return out
+    log = b""
+    ping_sent, ping_rtt, ping_n, ping_t = {}, [], [0], [0.0]
+    echo = [0]          # pending end-to-end test event from the N64
+    # controller -> Mac latency: the N64 stamps its tick (46.875 MHz, low 32 bits) on PONG and JOY lines. Each PONG
+    # gives an offset estimate n64 - (sent + received) / 2, exact to half the difference between the two legs; the
+    # quickest of the last 8 round trips (4 s) is used, so neither poll waits nor clock drift (~ppm) matter much.
+    N64_HZ = 46_875_000
+    sync = []           # (rtt, mac midpoint, n64 tick)
+    joy_lat, joy_n64, joy_state = [], [], {"keys": None, "x": 0, "y": 0, "n": 0}
+
+    def n64_to_mac(tick):
+        if not sync: return None
+        rtt, mid, ref = min(sync[-8:])
+        d = (tick - ref) & 0xFFFFFFFF
+        if d >= 0x80000000: d -= 0x100000000
+        return mid + d / N64_HZ
+
+    def on_pkt(kind, body):
+        nonlocal log
+        if kind == "U":
+            log += body[4:] if len(body) > 4 else body
+            *lines, log = log.split(b"\n")
+            for l in lines:
+                t = l.decode("ascii", "replace").strip()
+                if t.startswith("EV "):      # end-to-end test event: answer in the very next frame
+                    echo[0] = int(t[3:]); continue
+                if t.startswith("PONG "):    # latency probe: round trip Mac -> SDRAM -> N64 -> USB log -> Mac
+                    now = time.perf_counter()
+                    f = t.split()
+                    sent = ping_sent.pop(int(f[1]), None)
+                    if sent is not None:
+                        ping_rtt.append(now - sent)
+                        if len(f) > 2:
+                            sync.append((now - sent, (sent + now) / 2, int(f[2], 16)))
+                            del sync[:-8]
+                    continue
+                if t.startswith("JOY "):     # controller: keys, stick x y, N64 tick of the reading
+                    now = time.perf_counter()
+                    f = t.split()
+                    keys = int(f[1], 16)
+                    if len(f) >= 5:
+                        joy_state["x"], joy_state["y"] = int(f[2]), int(f[3])
+                        tm = n64_to_mac(int(f[4], 16))
+                        if tm is not None: joy_lat.append(now - tm)
+                        if len(f) >= 6:   # inside the N64: reading -> line sent
+                            joy_n64.append(((int(f[5], 16) - int(f[4], 16)) & 0xFFFFFFFF) / N64_HZ)
+                    joy_state["n"] += 1
+                    if keys != joy_state["keys"]:
+                        joy_state["keys"] = keys
+                        print(f"N64: JOY {keys:04X}", flush=True)
+                    continue
+                print("N64:", t, flush=True)
+    c.on_pkt = on_pkt
+    c.start_reader()    # N64 log lines (controller, PONG) as they arrive, not at the next reply
+
+    def rgba5551(px):   # px: N x 3 uint8 RGB
+        px = px.astype(np.uint16)
+        return (((px[:, 0] >> 3) << 11) | ((px[:, 1] >> 3) << 6) | ((px[:, 2] >> 3) << 1) | 1).astype(">u2").tobytes()
+
+    TW, TH = 16, 8
+    rows, cols = h // TH, w // TW
+    mirror = [None, None]     # what the N64 has, per field (progressive: [0])
+    tiles_sent = 0
+    last_ack = [0x80000000]
+
+    # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
+    # (header +0x24 seq, +0x28 slack us). The Mac's send schedule (due, period) is steered so that slack = --lock:
+    # the frame lands just before its vblank instead of 0-16 ms early. Also follows the N64's clock (no drift skips).
+    lk = {"due": None, "per": 1 / fps, "seq": 0, "sl": [], "err": [], "miss": 0, "pw": 0, "cool": 0, "shift": 0}
+
+    def lock_update(slack_us):
+        T = lk["per"]
+        if a.interlaced:
+            # 480i: the N64 places a field only before the vblank of its own lines, so a field's slots come every
+            # 2 T. Error against that grid: a field just past its slot (slack ~2 T) is "a little late" (send
+            # earlier); a field a whole field out of step (slack ~T + target) needs the schedule moved by T. The
+            # reports trail the sends by a couple of fields: the next few after a shift are ignored.
+            lk["sl"].append(slack_us / 1000)
+            if slack_us / 1e6 > T / 2: lk["miss"] += 1
+            if lk["cool"]:
+                lk["cool"] -= 1; return
+            err = slack_us / 1e6 - a.lock / 1000
+            while err > T: err -= 2 * T
+            if err > T / 2:
+                lk["pw"] += 1
+                if lk["pw"] >= 3:
+                    lk["due"] += T; lk["pw"] = 0; lk["cool"] = 6; lk["shift"] += 1
+                return
+            lk["pw"] = 0
+            lk["due"] += max(-0.0015, min(0.0015, 0.25 * err))
+            lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.002 * err))
+            lk["err"].append(err * 1000)
+            return
+        err = slack_us / 1e6 - a.lock / 1000
+        while err > T / 2: err -= T          # sat almost a frame = missed the zone by a little: send earlier
+        while err < -T / 2: err += T
+        lk["due"] += max(-0.0015, min(0.0015, 0.25 * err))     # positive: frames wait too long -> send later
+        lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.002 * err))
+        lk["sl"].append(slack_us / 1000); lk["err"].append(err * 1000)
+        if slack_us / 1e6 > T / 2: lk["miss"] += 1          # ready after its zone: shown a vblank late
+
+    def read_ack():
+        ack, sseq, slack = struct.unpack(">III", c.read(HDR + 0x20, 12))
+        if a.lock is not None and lk["due"] is not None and sseq != lk["seq"]:
+            if lk["seq"]: lock_update(slack)
+            lk["seq"] = sseq
+        return ack
+
+    def yuv_tiles(Tc):
+        """Tc: n x 8 x 16 RGBA8888 -> per tile Y (8 x 16 bytes), then chroma rows of 8 (U-128, V-128) int8 pairs:
+        4 rows averaged over 2 x 2 pixels (4:2:0) or 8 rows over 2 x 1 (4:2:2). Full-range BT.601 (JPEG)."""
+        R = ((Tc >> 24) & 255).astype(np.float32); G = ((Tc >> 16) & 255).astype(np.float32); B = ((Tc >> 8) & 255).astype(np.float32)
+        Y = 0.299 * R + 0.587 * G + 0.114 * B
+        U = (B - Y) / 1.772; V = (R - Y) / 1.402
+        nt = len(Tc)
+        if nt == 0: return b""
+        if a.yuv422: U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
+        else: U = U.reshape(nt, 4, 2, 8, 2).mean((2, 4)); V = V.reshape(nt, 4, 2, 8, 2).mean((2, 4))
+        C = np.clip(np.rint(np.stack([U, V], -1)), -128, 127).astype(np.int8).reshape(nt, -1).view(np.uint8)
+        Yb = np.clip(np.rint(Y), 0, 255).astype(np.uint8).reshape(nt, 128)
+        return np.hstack([Yb, C]).tobytes()
+
+    def take_echo(v):
+        """End-to-end test: if the N64 sent an event, paint a 32x16 box top-left (white for odd events, black for
+        even) into this frame and return the event number to tag it with."""
+        n = echo[0]
+        if not n: return 0
+        echo[0] = 0
+        if a.rgb32: v[:16, :32] = 0xFFFFFFFF if n & 1 else 0x000000FF
+        else: v[:16, :32] = 0xFFFF if n & 1 else 0x0001
+        return n
+
+    def tiles_frame(v, seq, field=0, tag=0):
+        """v: H x W uint16 (RGBA5551). Waits for the N64 (at most 3 frames ahead), returns the slot payload."""
+        nonlocal mirror, tiles_sent
+        # the ACK read is a USB round trip (and waits out N64 cart reads): skip it while the last one proves
+        # the N64 is close enough
+        ack = last_ack[0]
+        if mirror[field] is None or (ack & 0x80000000) or seq - (ack & 0x7FFFFFFF) > a.ahead - 1 or seq % 8 == 0 \
+                or a.lock is not None:
+            ack = read_ack(); last_ack[0] = ack
+        if mirror[field] is not None and not (ack & 0x80000000) and (ack & 0x7FFFFFFF) <= seq \
+                and seq - (ack & 0x7FFFFFFF) > a.ahead:   # at most --ahead (<= 3: slot seq overwrites seq - 4)
+            return None        # the N64 is behind: skip this picture (the next delta covers it), stay real-time
+        key = mirror[field] is None or bool(ack & 0x80000000) or (ack & 0x7FFFFFFF) > seq
+        if key and not a.interlaced: mirror[1] = None
+        T = v.reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)            # rows x cols x 8 x 16
+        if key:
+            ch = np.ones((rows, cols), bool)
+        else:
+            M = mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)
+            if a.tol:
+                d = np.zeros(T.shape, T.dtype)
+                fields = ((24, 255), (16, 255), (8, 255)) if a.rgb32 else ((11, 31), (6, 31), (1, 31))
+                for bit, mk in fields:   # per-channel difference (RGBA8888 or RGBA5551 fields)
+                    x = (T >> bit) & mk; y = (M >> bit) & mk
+                    d = np.maximum(d, np.where(x > y, x - y, y - x))
+                ch = (d > a.tol).any(axis=(2, 3))
+            else:
+                ch = (T != M).any(axis=(2, 3))
+        idx = np.flatnonzero(ch).astype(">u2")
+        n = len(idx)
+        ib = idx.tobytes(); ib += bytes((-len(ib)) % 8)
+        if key: mirror[field] = v.copy()
+        else:   # the N64's picture: only the tiles sent change (with --tol, unsent tiles keep their old pixels)
+            mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)[ch] = T[ch]
+        tiles_sent += n
+        if a.yuv: body = yuv_tiles(T[ch])
+        elif a.rgb24: body = np.ascontiguousarray(T[ch].astype(">u4").view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
+        else: body = T[ch].astype(">u4" if a.rgb32 else ">u2").tobytes()
+        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | (tag << 8)) + ib + body
+
+    if a.tiles:
+        c.cmd("C", 1, 1)                                        # ROM_WRITE_ENABLE: the N64 writes its ACK
+        c.write(HDR + 0x20, struct.pack(">I", 0x80000000))
+
+    n, seq, t0, skipped, dropped = 0, 0, time.time(), 0, [0]
+    # phase-locked: the N64 may hold 2 (a late frame + the on-time one, placed together: catch-up, bit 8)
+    hdr_ahead = (max(2, a.ahead) | 0x100) if a.lock is not None else a.ahead
+    size = w * h + 1024 if ci8 else w * sh * 3      # pal8 rawvideo: indices, then the palette (256 x BGRA)
+    # ffmpeg is read on its own thread and only the newest frames are kept: if the USB side falls behind, a blocked
+    # video pipe would stall ffmpeg's audio too (audio underruns on the N64); dropped pictures are covered by the
+    # next tiles delta
+    frames, fcond, done = [], threading.Condition(), [False]
+
+    def video_reader():
+        while True:
+            raw = ff.stdout.read(size)
+            if len(raw) < size: break
+            if a.tiles:
+                px = np.frombuffer(raw, np.uint8).reshape(sh, w, 3).astype(np.uint16)
+                if a.rgb32:
+                    p32 = px.astype(np.uint32)
+                    item = (p32[..., 0] << 24) | (p32[..., 1] << 16) | (p32[..., 2] << 8) | 0xFF
+                else:
+                    item = ((px[..., 0] >> 3) << 11) | ((px[..., 1] >> 3) << 6) | ((px[..., 2] >> 3) << 1) | 1
+            elif ci8:
+                pal = np.frombuffer(raw[w * h:], np.uint8).reshape(256, 4)[:, [2, 1, 0]]
+                item = rgba5551(pal) + raw[:w * h]
+            else:
+                item = rgba5551(np.frombuffer(raw, np.uint8).reshape(-1, 3))
+            with fcond:
+                while len(frames) >= 30: fcond.wait()     # ffmpeg is held back here (half a second ahead)
+                frames.append(item)
+                fcond.notify_all()
+        with fcond:
+            done[0] = True; fcond.notify()
+    threading.Thread(target=video_reader, daemon=True).start()
+    prof = {"wait": 0.0, "tiles": 0.0, "usb": 0.0}
+    fi = -1
+    next_par = 0
+    while True:
+        tp = time.perf_counter()
+        with fcond:
+            while not frames and not done[0]: fcond.wait()
+            if not frames: break
+            item = frames.pop(0)
+            fcond.notify_all()
+        fi += 1
+        if clock[0] is None: clock[0] = time.perf_counter()
+        if a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
+            if lk["due"] is None: lk["due"] = clock[0]
+            due = lk["due"]; lk["due"] += lk["per"]
+        else:
+            due = clock[0] + fi / fps
+        now = time.perf_counter()
+        if now > due + 2 / fps and frames:      # behind: drop pictures (the next tiles delta covers them)
+            dropped[0] += 1; continue
+        # 480i: the fields sent must alternate (the N64 draws each just before the VI scans its lines; one out of
+        # order makes it hold a field: a jump). After a drop or skip, the next picture of the wrong parity goes too.
+        if a.interlaced and (fi & 1) != next_par:
+            dropped[0] += 1; continue
+        if now < due:   # macOS oversleeps by up to ~1 ms: sleep to 1 ms before, spin the rest
+            if due - now > 0.0012: time.sleep(due - now - 0.001)
+            while time.perf_counter() < due: pass
+        tq = time.perf_counter(); prof["wait"] += tq - tp; tp = tq
+        seq += 1
+        try:
+            if a.interlaced:
+                field = fi & 1
+                v = np.ascontiguousarray(item[field::2]); tag = take_echo(v)
+                fr = tiles_frame(v, seq, field, tag)
+            else:
+                if a.tiles:
+                    v = item.copy(); tag = take_echo(v)
+                    fr = tiles_frame(v, seq, 0, tag)
+                else:
+                    fr = item
+            tq = time.perf_counter(); prof["tiles"] += tq - tp; tp = tq
+            aud = take_audio()
+            if fr is None:
+                seq -= 1; skipped += 1
+                c.write_many(aud + [(HDR + 0x10, struct.pack(">I", awr))])
+            else:   # audio, the frame, then the header with the audio position: one round trip
+                pw = []
+                if time.perf_counter() - ping_t[0] > 0.5:   # a latency probe twice a second, in the same round trip
+                    ping_n[0] += 1; ping_t[0] = time.perf_counter(); ping_sent[ping_n[0]] = ping_t[0]
+                    pw = [(HDR + 0x30, struct.pack(">I", ping_n[0]))]
+                c.write_many(pw + aud + [(SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
+                                         (HDR, b"STRM" + struct.pack(">IIII", seq, mode, hdr_ahead, awr))])
+                next_par ^= 1
+            tq = time.perf_counter(); prof["usb"] += tq - tp; tp = tq
+        except Exception as e:        # (IOError, FtdiError) the console was reset or power-cycled: resync and carry on
+            print(f"Mac: {e}; reopening the SC64", flush=True)
+            try: c.s.close()
+            except Exception: pass
+            for _ in range(60):
+                time.sleep(1)
+                try:
+                    c = SC64(a.port); c.on_pkt = on_pkt; c.start_reader(); mirror = [None, None]
+                    if a.tiles: c.cmd("C", 1, 1)
+                    break
+                except Exception as e2:
+                    print(f"Mac: reopen failed: {e2}", flush=True)
+            else:
+                raise SystemExit(1)     # run.sh starts a fresh process
+        n += 1
+        if time.time() - t0 >= 5:
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" if a.tiles else ""
+            print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
+                  " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
+            if lk["sl"]:
+                sl, er = sorted(lk["sl"]), lk["err"]
+                print(f"Mac: lock {1 / lk['per']:.3f} Hz, slack ms median {sl[len(sl) // 2]:.1f} min {sl[0]:.1f} "
+                      f"max {sl[-1]:.1f}, |err| avg {sum(abs(x) for x in er) / max(1, len(er)):.2f} ms, missed {lk['miss']} ({len(sl)})"
+                      + (f", field shifts {lk['shift']}" if a.interlaced else ""), flush=True)
+                lk["sl"].clear(); lk["err"].clear(); lk["miss"] = 0; lk["shift"] = 0
+            if ping_rtt:
+                r = sorted(1000 * x for x in ping_rtt)
+                print(f"Mac: ping round trip ms min {r[0]:.1f} median {r[len(r) // 2]:.1f} max {r[-1]:.1f} ({len(r)})", flush=True)
+                ping_rtt.clear()
+            if joy_lat:
+                r = sorted(1000 * x for x in joy_lat)
+                q = sorted(1000 * x for x in joy_n64) or [0.0]
+                print(f"Mac: controller -> Mac ms min {r[0]:.2f} median {r[len(r) // 2]:.2f} p99 {r[len(r) * 99 // 100]:.2f} "
+                      f"max {r[-1]:.2f}, >5 ms {sum(x > 5 for x in r)} of {len(r)}; inside N64 median {q[len(q) // 2]:.2f} "
+                      f"max {q[-1]:.2f}, stick {joy_state['x']} {joy_state['y']}", flush=True)
+                joy_lat.clear(); joy_n64.clear()
+            for k in list(ping_sent):
+                if time.perf_counter() - ping_sent[k] > 2: del ping_sent[k]
+            for k in prof: prof[k] = 0.0
+            tiles_sent = 0; skipped = 0; dropped[0] = 0
+            n, t0 = 0, time.time()
+
+
+if __name__ == "__main__":
+    # Ctrl-C / kill: leave at once. A normal interpreter exit can hang on the libusb reader thread's pending bulk
+    # read (the process then keeps the FT232H claimed and the next run can't open it); the OS frees the device.
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.stdout.flush()
+        os._exit(0)

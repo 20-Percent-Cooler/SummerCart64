@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Upload a ROM (<= 64 MiB - shadow, .z64 big-endian) and boot it, like `sc64deployer upload`, over our own link
+(works in 245 FIFO mode, where the stock deployer can't talk to the cart).
+
+    sc64up.py ROM.z64 [--port serial|usb|usb245]
+
+Then press Reset on the console (a power cycle wipes the SDRAM). Config IDs (sw/deployer/src/sc64/types.rs):
+2 ROM shadow, 14 ROM extended, 5 boot mode (1 = ROM through the bootloader)."""
+import argparse
+import sys
+
+from sc64 import SC64
+
+ap = argparse.ArgumentParser()
+ap.add_argument("rom")
+ap.add_argument("--port", default="serial")
+a = ap.parse_args()
+d = open(a.rom, "rb").read()
+if d[:4] != b"\x80\x37\x12\x40": sys.exit("not a big-endian .z64")
+if len(d) > 0x4000000 - 0x800000: sys.exit("too big for this simple uploader (needs ROM shadow / extended)")
+c = SC64(None if a.port == "serial" else a.port)
+if c.cmd("v") != b"SCv2": sys.exit("not an SC64")
+for o in range(0, len(d), 1 << 20):
+    c.write(o, d[o:o + (1 << 20)])
+c.cmd("C", 2, 0)
+c.cmd("C", 14, 0)
+c.cmd("C", 5, 1)
+ok = c.read(0, len(d)) == d
+print(f"uploaded {len(d)} bytes, verify {'ok' if ok else 'BAD'}, boot mode ROM")
+c.s.close()
+sys.exit(0 if ok else 1)
