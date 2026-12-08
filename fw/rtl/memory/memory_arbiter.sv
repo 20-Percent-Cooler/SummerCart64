@@ -38,7 +38,10 @@ module memory_arbiter (
 
     assign n64_sdram_request = n64_bus.request && !n64_bus.address[26];
     assign cfg_sdram_request = !n64_scb.pi_sdram_active && cfg_bus.request && !cfg_bus.address[26];
-    assign usb_dma_sdram_request = !n64_scb.pi_sdram_active && usb_dma_bus.request && !usb_dma_bus.address[26];
+    // usb-overlap: USB writes may also run during an N64 PI read while its 4-word prefetch FIFO is full (the N64
+    // gets the next access by priority and the FIFO refills before USB gets another), so USB and the N64's cart
+    // reads overlap instead of taking turns. Never during PI writes.
+    assign usb_dma_sdram_request = (!n64_scb.pi_sdram_active || n64_scb.pi_usb_ok) && usb_dma_bus.request && !usb_dma_bus.address[26];
     assign sd_dma_sdram_request = !n64_scb.pi_sdram_active && sd_dma_bus.request && !sd_dma_bus.address[26];
 
     assign n64_flash_request = n64_bus.request && (n64_bus.address[26:24] == 3'b100);

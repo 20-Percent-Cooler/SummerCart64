@@ -72,6 +72,7 @@ interface n64_scb ();
 
     logic pi_sdram_active;
     logic pi_flash_active;
+    logic pi_usb_ok;      // a PI read with its prefetch FIFO full: USB may take one SDRAM access
     logic [31:0] pi_debug_address;
     logic [16:0] pi_debug_rw_count;
     logic pi_debug_direction;
@@ -159,6 +160,7 @@ interface n64_scb ();
 
         output pi_sdram_active,
         output pi_flash_active,
+        output pi_usb_ok,
 
         output pi_debug_address,
         output pi_debug_rw_count,
@@ -264,7 +266,8 @@ interface n64_scb ();
 
     modport arbiter (
         input pi_sdram_active,
-        input pi_flash_active
+        input pi_flash_active,
+        input pi_usb_ok
     );
 
 endinterface
