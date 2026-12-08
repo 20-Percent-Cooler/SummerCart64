@@ -130,8 +130,13 @@ module memory_bram (
         dd_bram_rdata <= dd_bram[mem_bus.address[9:1]];
     end
 
+    // one more register on the N64 side read: the block RAM's clock-to-out plus the PI read mux was the slowest path
+    // in the design. The PI reads this many clocks after the address settles (LAT / PWD are hundreds of ns).
+    logic [15:0] dd_n64_rdata_q;
+
     always_ff @(posedge clk) begin
-        n64_scb.dd_rdata <= dd_bram[{2'b00, n64_scb.dd_address}];
+        dd_n64_rdata_q <= dd_bram[{2'b00, n64_scb.dd_address}];
+        n64_scb.dd_rdata <= dd_n64_rdata_q;
     end
 
 

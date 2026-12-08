@@ -147,6 +147,17 @@ module n64_pi (
 
 
     // Address decoding
+    // The decode works on its own copy of the address high half, a clock after aleh_op: a fabric register the
+    // placer can put next to the range compares (n64_pi_dq_in sits in the I/O cell, far away). Same data, 10 ns later;
+    // alel_op is hundreds of ns after aleh_op.
+    logic aleh_op_q;
+    logic [15:0] pi_addr_high /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
+
+    always_ff @(posedge clk) begin
+        aleh_op_q <= aleh_op;
+        if (aleh_op) pi_addr_high <= n64_pi_dq_in;
+    end
+
 
     const bit [31:0] DDIPL_OFFSET       = 32'h03BC_0000;
     const bit [31:0] SAVE_OFFSET        = 32'h03FE_0000;
@@ -171,7 +182,7 @@ module n64_pi (
             reg_bus.dd_select <= 1'b0;
             reg_bus.flashram_select <= 1'b0;
             reg_bus.cfg_select <= 1'b0;
-        end else if (aleh_op) begin
+        end else if (aleh_op_q) begin
             read_port <= PORT_NONE;
             write_port <= PORT_NONE;
             mem_offset <= 32'd0;
@@ -181,7 +192,7 @@ module n64_pi (
             reg_bus.cfg_select <= 1'b0;
 
             if (n64_scb.dd_enabled) begin
-                if (n64_pi_dq_in == 16'h0500) begin
+                if (pi_addr_high == 16'h0500) begin
                     read_port <= PORT_REG;
                     write_port <= PORT_REG;
                     reg_bus.dd_select <= 1'b1;
@@ -189,7 +200,7 @@ module n64_pi (
             end
 
             if (n64_scb.ddipl_enabled) begin
-                if (n64_pi_dq_in >= 16'h0600 && n64_pi_dq_in < 16'h0640) begin
+                if (pi_addr_high >= 16'h0600 && pi_addr_high < 16'h0640) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_NONE;
                     mem_offset <= (-32'h0600_0000) + DDIPL_OFFSET;
@@ -198,7 +209,7 @@ module n64_pi (
             end
 
             if (n64_scb.flashram_enabled) begin
-                if (n64_pi_dq_in >= 16'h0800 && n64_pi_dq_in < 16'h0802) begin
+                if (pi_addr_high >= 16'h0800 && pi_addr_high < 16'h0802) begin
                     read_port <= PORT_REG;
                     write_port <= PORT_REG;
                     mem_offset <= (-32'h0800_0000) + SAVE_OFFSET;
@@ -210,17 +221,17 @@ module n64_pi (
                 end
             end else if (n64_scb.sram_enabled) begin
                 if (n64_scb.sram_banked) begin
-                    if (n64_pi_dq_in >= 16'h0800 && n64_pi_dq_in < 16'h0810) begin
-                        if (n64_pi_dq_in[3:2] != 2'b11 && n64_pi_dq_in[1:0] == 2'b00) begin
+                    if (pi_addr_high >= 16'h0800 && pi_addr_high < 16'h0810) begin
+                        if (pi_addr_high[3:2] != 2'b11 && pi_addr_high[1:0] == 2'b00) begin
                             read_port <= PORT_MEM;
                             write_port <= PORT_MEM;
-                            mem_offset <= (-32'h0800_0000) - {n64_pi_dq_in[3:2], 18'd0} + {n64_pi_dq_in[3:2], 15'd0} + SAVE_OFFSET;
+                            mem_offset <= (-32'h0800_0000) - {pi_addr_high[3:2], 18'd0} + {pi_addr_high[3:2], 15'd0} + SAVE_OFFSET;
                             sram_selected <= 1'b1;
                             n64_scb.pi_sdram_active <= 1'b1;
                         end
                     end
                 end else begin
-                    if (n64_pi_dq_in >= 16'h0800 && n64_pi_dq_in < 16'h0802) begin
+                    if (pi_addr_high >= 16'h0800 && pi_addr_high < 16'h0802) begin
                         read_port <= PORT_MEM;
                         write_port <= PORT_MEM;
                         mem_offset <= (-32'h0800_0000) + SAVE_OFFSET;
@@ -231,14 +242,14 @@ module n64_pi (
             end
 
             if (n64_scb.bootloader_enabled) begin
-                if (n64_pi_dq_in >= 16'h1000 && n64_pi_dq_in < 16'h101E) begin
+                if (pi_addr_high >= 16'h1000 && pi_addr_high < 16'h101E) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_NONE;
                     mem_offset <= (-32'h1000_0000) + BOOTLOADER_OFFSET;
                     n64_scb.pi_flash_active <= 1'b1;
                 end
             end else begin
-                if (n64_pi_dq_in >= 16'h1000 && n64_pi_dq_in < 16'h1400) begin
+                if (pi_addr_high >= 16'h1000 && pi_addr_high < 16'h1400) begin
                     read_port <= PORT_MEM;
                     write_port <= n64_scb.rom_write_enabled ? PORT_MEM : PORT_NONE;
                     mem_offset <= (-32'h1000_0000);
@@ -247,7 +258,7 @@ module n64_pi (
             end
 
             if (n64_scb.rom_shadow_enabled) begin
-                if (n64_pi_dq_in >= 16'h13FE && n64_pi_dq_in < 16'h1400) begin
+                if (pi_addr_high >= 16'h13FE && pi_addr_high < 16'h1400) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_NONE;
                     mem_offset <= (-32'h13FE_0000) + SHADOW_OFFSET;
@@ -256,7 +267,7 @@ module n64_pi (
             end
 
             if (n64_scb.rom_extended_enabled) begin
-                if (n64_pi_dq_in >= 16'h1400 && n64_pi_dq_in < 16'h14E0) begin
+                if (pi_addr_high >= 16'h1400 && pi_addr_high < 16'h14E0) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_NONE;
                     mem_offset <= (-32'h1400_0000) + FLASH_OFFSET;
@@ -265,21 +276,21 @@ module n64_pi (
             end
 
             if (n64_scb.cfg_unlock) begin
-                if (n64_pi_dq_in >= 16'h1FFC && n64_pi_dq_in < 16'h1FFE) begin
+                if (pi_addr_high >= 16'h1FFC && pi_addr_high < 16'h1FFE) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_NONE;
                     mem_offset <= (-32'h1FFC_0000) + SHADOW_OFFSET;
                     n64_scb.pi_flash_active <= 1'b1;
                 end
 
-                if (n64_pi_dq_in >= 16'h1FFE && n64_pi_dq_in < 16'h1FFF) begin
+                if (pi_addr_high >= 16'h1FFE && pi_addr_high < 16'h1FFF) begin
                     read_port <= PORT_MEM;
                     write_port <= PORT_MEM;
                     mem_offset <= (-32'h1FFE_0000) + BUFFER_OFFSET;
                 end
             end
 
-            if (n64_pi_dq_in >= 16'h1FFF && n64_pi_dq_in < 16'h2000) begin
+            if (pi_addr_high >= 16'h1FFF && pi_addr_high < 16'h2000) begin
                 read_port <= n64_scb.cfg_unlock ? PORT_REG : PORT_NONE;
                 write_port <= PORT_REG;
                 reg_bus.cfg_select <= 1'b1;

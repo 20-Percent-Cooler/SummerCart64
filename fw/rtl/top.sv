@@ -18,10 +18,14 @@ module top (
     inout n64_cic_dq,
 
     input usb_pwrsav,
-    output usb_clk,
-    output usb_cs,
-    input usb_miso,
+    inout usb_clk,
+    inout usb_cs,
+    inout usb_miso,
     inout [7:0] usb_miosi,
+    input usb_clkout,
+    output usb_wr_n,
+    output usb_siwu_n,
+    output usb_oe_n,
 
     input sd_det,
     output sd_clk,
@@ -162,7 +166,11 @@ module top (
         .usb_clk(usb_clk),
         .usb_cs(usb_cs),
         .usb_miso(usb_miso),
-        .usb_miosi(usb_miosi)
+        .usb_miosi(usb_miosi),
+        .usb_clkout(usb_clkout),
+        .usb_wr_n(usb_wr_n),
+        .usb_siwu_n(usb_siwu_n),
+        .usb_oe_n(usb_oe_n)
     );
 
     memory_dma memory_usb_dma_inst (
