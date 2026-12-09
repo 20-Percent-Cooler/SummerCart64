@@ -690,7 +690,9 @@ static void directAdvance(bool zone) {
         rspq_flush();   /* rspq only wakes the RSP on a flush / wait */
     }
     /* the next placement's zone: on the cadence (this frame's intended zone + hold), or from now if far off */
-    if ((int32_t)(sZoneN - sNextZone) > 8 || (int32_t)(sNextZone - sZoneN) > 8) sNextZone = sZoneN;
+    /* more than a vblank late (480i: a missed field waits 2 for its parity), or far off: the cadence restarts from
+     * here (else it stays behind for good and every hold after is skipped) */
+    if ((int32_t)(sZoneN - sNextZone) > 1 || (int32_t)(sNextZone - sZoneN) > 8) sNextZone = sZoneN;
     sNextZone += sP[b].hold; sLastHold = sP[b].hold;
     sPHead = (sPHead + 1) % sNpb; sPCount--;
     if (sPCount && sNeedDec[sPHead]) dctDecode(sPHead);   /* the next frame's decode, behind this blit */

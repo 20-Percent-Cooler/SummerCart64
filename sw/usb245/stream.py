@@ -93,6 +93,9 @@ def main():
     ap.add_argument("--ahead", type=int, default=3, choices=(1, 2, 3),
                     help="tiles: frames the Mac may run ahead of the N64, also the N64's queue before vblank (latency "
                          "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
+    ap.add_argument("--fmv", action="store_true",
+                    help="game FMV (e.g. PS1 320x224 at 15 fps): 320-wide 240p, 24-bit RGB, every change sent (--tol 0), "
+                         "not stretched; film mode holds each frame (15 fps: 4 vblanks)")
     ap.add_argument("--film", type=int, default=None, choices=(0, 1),
                     help="progressive tiles: send each source frame once with how many vblanks the N64 shows it (24 fps: "
                          "3, 2, 3, 2 ...), so a frame has 2-3 vblanks to come over USB + the cart bus. Default: on for "
@@ -137,6 +140,10 @@ def main():
     BUDGET = {"L": 880, "M": 1000, "S": 1200}
     if a.max_tiles is None: a.max_tiles = BUDGET[a.dct] if (a.interlaced and a.dct) else 0
     if a.dct: a.yuv422 = True
+    if a.fmv:
+        if a.wide or a.interlaced or a.yuv or a.yuv422 or a.dct: ap.error("--fmv is 320-wide 24-bit RGB: drop --wide / --interlaced / --yuv* / --dct")
+        a.tiles = a.rgb24 = True
+        if a.tol is None: a.tol = 0
     if a.yuv422: a.yuv = True
     if a.yuv and a.rgb24: ap.error("--yuv and --rgb24 are different wire formats: pick one")
     if a.rgb24 or a.yuv: a.rgb32 = True
@@ -144,7 +151,7 @@ def main():
     if a.tol is None: a.tol = 4 if a.rgb32 else 0
     if a.fps is None: a.fps = 59.94 if a.interlaced else 59.826
     film = None   # --film: the source's frame rate (the N64 still runs at a.fps vblanks a second)
-    if a.film != 0 and a.tiles and not a.interlaced:
+    if a.film != 0 and a.tiles:
         try:
             r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate",
                                 "-of", "csv=p=0", a.input], capture_output=True, text=True, timeout=20).stdout.strip().split("/")
@@ -153,9 +160,12 @@ def main():
             src_fps = 0
         if 1 <= src_fps <= (a.fps if a.film else 30.5): film = src_fps
     if film:
-        print(f"Mac: film {film:g} fps: each frame once, held {a.fps / film:.2f} vblanks on average", flush=True)
-        # ready 20 ms before its zone on average: a frame's USB write + cart DMA varies ~5-40 ms with its size
-        if a.lock is None: a.lock = 20.0
+        print(f"Mac: film {film:g} fps: each frame once" + (" as its two fields" if a.interlaced else "") +
+              f", held {a.fps / film:.2f} vblanks on average", flush=True)
+        # ready 20 ms before its zone on average: a frame's USB write + cart DMA varies ~5-40 ms with its size.
+        # 480i 30: a field that misses its zone waits 2 for its parity, which reads as a long wait (send later):
+        # at 20 ms 25-40 fields in 5 s missed, at 30 none
+        if a.lock is None: a.lock = 30.0 if a.interlaced else 20.0
     # 480i: 5 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
     # every other vblank), not one. 3 ms missed 5-15 % of the fields (the Mac's encode time varies), 5 ms ~none
     # --dct L: 8 ms (its DMA cart -> RDRAM takes 5-7.6 ms a field, M's 3-4: at 5 ms 7-17 fields in 5 s missed their
@@ -594,6 +604,7 @@ def main():
             with fcond:
                 while len(frames) >= 30: fcond.wait()     # ffmpeg is held back here (half a second ahead)
                 frames.append(item)
+                if film and a.interlaced: frames.append(item)   # 480i film: one picture per field
                 fcond.notify_all()
         with fcond:
             done[0] = True; fcond.notify()
@@ -611,28 +622,41 @@ def main():
             fcond.notify_all()
         fi += 1
         if clock[0] is None: clock[0] = time.perf_counter()
-        # film: picture fi covers vblanks K(fi) .. K(fi + 1) - 1 (24 fps at 59.83: 3, 2, 3, 2 ...)
-        hold = (int(math.floor((fi + 1) * fps / film + 0.5)) - int(math.floor(fi * fps / film + 0.5))) if film else 1
-        hold = max(1, min(8, hold))
+        # film: film frame j covers vblanks K(j) .. K(j + 1) - 1 (24 fps at 59.83: 3, 2, 3, 2 ...). 480i: as its two
+        # fields, the first (parity K(j) & 1: the field the VI scans then) for 1 vblank, the other for the rest: both
+        # halves stay drawn, so the VI repeats a field the way DVD 3:2 pulldown does
+        par = fi & 1
+        if film:
+            K = lambda j: int(math.floor(j * fps / film + 0.5))
+            if a.interlaced:
+                j, sub = fi >> 1, fi & 1
+                h = K(j + 1) - K(j); par = (K(j) & 1) ^ sub
+                hold = 1 if sub == 0 else h - 1
+                vb = K(j) + sub
+            else:
+                hold = K(fi + 1) - K(fi); vb = K(fi)
+            hold = max(1, min(8, hold))
+        else:
+            hold = 1; vb = fi
         if a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
             if lk["due"] is None: lk["due"] = clock[0]
             due = lk["due"]; lk["due"] += lk["per"] * hold
         else:
-            due = clock[0] + (math.floor(fi * fps / film + 0.5) if film else fi) / fps
+            due = clock[0] + vb / fps
         now = time.perf_counter()
         if now > due + 2 / fps and frames:      # behind: drop pictures (the next tiles delta covers them)
             dropped[0] += 1; continue
         # 480i: the fields sent must alternate (the N64 draws each just before the VI scans its lines; one out of
         # order makes it hold a field: a jump). After a drop or skip, the next picture of the wrong parity goes too.
-        if a.interlaced and (fi & 1) != next_par:
+        if a.interlaced and not film and (fi & 1) != next_par:
             dropped[0] += 1; continue
         tq = time.perf_counter(); prof["wait"] += tq - tp; tp = tq
         seq += 1
         try:
             if a.interlaced:
-                field = fi & 1
+                field = par
                 v = np.ascontiguousarray(item[field::2]); tag = take_echo(v)
-                fr = tiles_frame(v, seq, field, tag)
+                fr = tiles_frame(v, seq, field, tag, hold)
             else:
                 if a.tiles:
                     v = item.copy(); tag = take_echo(v)
