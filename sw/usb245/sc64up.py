@@ -25,7 +25,7 @@ for o in range(0, len(d), 1 << 20):
 c.cmd("C", 2, 0)
 c.cmd("C", 14, 0)
 c.cmd("C", 5, 1)
-ok = c.read(0, len(d)) == d
+ok = all(c.read(o, min(1 << 20, len(d) - o)) == d[o:o + (1 << 20)] for o in range(0, len(d), 1 << 20))   # 1 MiB reads: one big read times out
 print(f"uploaded {len(d)} bytes, verify {'ok' if ok else 'BAD'}, boot mode ROM")
 c.s.close()
 sys.exit(0 if ok else 1)
