@@ -30,9 +30,11 @@
  *               Mac's USB writes at the same time, so the two add up (16-bit 320x240: 13.6 + 10.6 ms = 41 fps).
  * The Mac writes the frame into slot seq % 4, then the header. The N64 polls the header; a new seq is DMAed
  * straight into a free framebuffer and shown on the next vblank (frames the N64 can't keep up with are skipped).
- * The cartridge bus runs at lat 0x05, pwd 0x02, pgs 0x0F, rls 0x01: pibench 22.9 MB/s, clean 5/5 with the PI prefetch
+ * The cartridge bus runs at lat 0x10, pwd 0x02, pgs 0x0F, rls 0x01: pibench ~22.5 MB/s, clean 5/5 with the PI prefetch
  * gateware (n64_pi.sv, firmware v2.20.2-piprefetch2). Stock gateware is clean only to pwd 03 / rls 02 (16.4 MB/s), and
  * the usb-overlap builds only to pwd 04 (14.6): on those, put the old line back (lat 0x10, pwd 0x04, pgs 0x07, rls 0x02).
+ * lat 0x05 (22.9 MB/s in pibench's 1 MiB DMAs) is NOT safe here: single io_reads of the header came back wrong while the
+ * Mac's USB writes held the SDRAM (the first word has to arrive within the latency): 2026-12-08 assert in audioPump.
  * Filters off at 640x240 (one pixel per output column); 320x240 needs FILTERS_RESAMPLE (libdragon asserts).
  */
 #include <libdragon.h>
@@ -41,6 +43,14 @@
 #include <stdlib.h>
 
 #define PI_REGS ((volatile uint32_t *)0xA4600000)
+/* Bus timing per direction (PI prefetch gateware): reads (the picture and audio DMAs) at pwd 02 / pgs 0F / rls 01, writes
+ * (ACK, stats, the USB log) at the old safe pwd 04 / pgs 07 / rls 02: the fast pulse is too short for the cart to latch
+ * write data (2026-12-08: the N64 log stopped). The timing may only change with the PI idle. */
+static inline void piWait(void) { while (PI_REGS[4] & 3) {} }
+static inline void piFast(void) { piWait(); PI_REGS[6] = 0x02; PI_REGS[7] = 0x0F; PI_REGS[8] = 0x01; }
+static inline void piSlow(void) { piWait(); PI_REGS[6] = 0x04; PI_REGS[7] = 0x07; PI_REGS[8] = 0x02; }
+#define ioW(a, v) do { piSlow(); io_write((a), (v)); } while (0)
+#define LOG(...) do { piSlow(); debugf(__VA_ARGS__); } while (0)
 #define HDR   0x12000000UL
 #define SLOT0 0x12100000UL
 #define SLOT_STEP 0x100000UL   /* 1 MiB: a 32-bit keyframe is 8 + 2400 + 1200 x 512 bytes */
@@ -75,8 +85,8 @@ static void audioPump(void) {
         if (sAudOn && wr - sAudRd >= bytes) {
             data_cache_hit_writeback_invalidate(buf, bytes);
             const uint32_t off = sAudRd % AUD_SIZE, first = off + bytes > AUD_SIZE ? AUD_SIZE - off : bytes;
-            dma_read(buf, AUD_RING + off, first);
-            if (first < bytes) dma_read((uint8_t *)buf + first, AUD_RING, bytes - first);
+            piFast(), dma_read(buf, AUD_RING + off, first);
+            if (first < bytes) piFast(), dma_read((uint8_t *)buf + first, AUD_RING, bytes - first);
             sAudRd += bytes;
         } else {
             memset(buf, 0, bytes);           /* short: one buffer of silence, keep the position (no re-prefill jump) */
@@ -124,10 +134,10 @@ static void expandSelfTest(void) {
         us[c] = (unsigned long)TICKS_TO_US(get_ticks() - t);
         data_cache_hit_invalidate(dst, N * 4);
         bad[c] = 0;
-        for (int i = 0; i < N; i++) if (dst[i] != ref[i]) { if (!bad[c]) debugf("EXP cmd %d first bad px %d: %08lx want %08lx\n", c, i, (unsigned long)dst[i], (unsigned long)ref[i]); bad[c]++; }
+        for (int i = 0; i < N; i++) if (dst[i] != ref[i]) { if (!bad[c]) LOG("EXP cmd %d first bad px %d: %08lx want %08lx\n", c, i, (unsigned long)dst[i], (unsigned long)ref[i]); bad[c]++; }
     }
     sExpCmd = bad[1] ? 0 : 1;
-    debugf("EXP scalar %lu us bad %d | vector %lu us bad %d -> using %s\n", us[0], bad[0], us[1], bad[1], sExpCmd ? "vector" : "scalar");
+    LOG("EXP scalar %lu us bad %d | vector %lu us bad %d -> using %s\n", us[0], bad[0], us[1], bad[1], sExpCmd ? "vector" : "scalar");
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
 }
 
@@ -163,12 +173,12 @@ static void yuvSelfTest(int is422) {
         const int got[4] = { (int)(px >> 24), (int)((px >> 16) & 255), (int)((px >> 8) & 255), (int)(px & 255) };
         for (int c = 0; c < 3; c++) { const int e = abs(got[c] - want[c]); if (e > worst) worst = e; }
         if (got[3] != 255 || abs(got[0] - want[0]) > 2 || abs(got[1] - want[1]) > 2 || abs(got[2] - want[2]) > 2) {
-            if (!bad) debugf("YUV%s first bad t%d y%d x%d: %08lx want %02x%02x%02xff\n", is422 ? "422" : "420", t, y, x,
+            if (!bad) LOG("YUV%s first bad t%d y%d x%d: %08lx want %02x%02x%02xff\n", is422 ? "422" : "420", t, y, x,
                              (unsigned long)px, want[0], want[1], want[2]);
             bad++;
         }
     }
-    debugf("YUV%s test: %d bad px, worst error %d, %lu us for %d tiles\n", is422 ? "422" : "420", bad, worst, us, NT);
+    LOG("YUV%s test: %d bad px, worst error %d, %lu us for %d tiles\n", is422 ? "422" : "420", bad, worst, us, NT);
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
 }
 /* Controller 1, read every main-loop pass (~1 ms) instead of once a frame (libdragon's joypad: up to 16.7 ms old):
@@ -207,7 +217,7 @@ static void joyService(bool buttonsOnly) {
     const int jx = (int8_t)(raw >> 8), jy = (int8_t)raw;
     const bool stickMoved = abs(jx - lastX) >= 2 || abs(jy - lastY) >= 2;
     if (keys != lastKeys || (!buttonsOnly && stickMoved && get_ticks() - lastStickT >= TICKS_FROM_MS(4))) {
-        debugf("JOY %04X %d %d %08lX %08lX\n", keys, jx, jy, (unsigned long)(uint32_t)jt, (unsigned long)(uint32_t)get_ticks());
+        LOG("JOY %04X %d %d %08lX %08lX\n", keys, jx, jy, (unsigned long)(uint32_t)jt, (unsigned long)(uint32_t)get_ticks());
         lastKeys = keys; lastX = jx; lastY = jy; lastStickT = get_ticks();
     }
 }
@@ -268,7 +278,7 @@ static bool applyTiles(uint32_t slot, int w, int h) {
     const uint32_t wireTile = (sMode & 32) ? TILE_W * TILE_H * 3 : TILE_BYTES;
     const uint32_t len = 8 + idxBytes + count * wireTile;
     data_cache_hit_writeback_invalidate(pay, len);
-    dma_read(pay, slot, len);
+    piFast(), dma_read(pay, slot, len);
     if (count) {
         const uint16_t *idx = (const uint16_t *)(pay + 8);
         uint8_t *tileData = pay + 8 + idxBytes;
@@ -329,7 +339,7 @@ static void dmaPump(void) {
     if (sDmaB < 0 || piBusy()) return;
     if (sDmaOff >= sDmaLen) { sP[sDmaB].st = P_READY; sP[sDmaB].tReady = get_ticks(); sDmaB = -1; return; }
     const uint32_t n = sDmaLen - sDmaOff > DMA_CHUNK ? DMA_CHUNK : sDmaLen - sDmaOff;
-    dma_read_async(sDmaDst + sDmaOff, sDmaSrc + sDmaOff, n);
+    piFast(), dma_read_async(sDmaDst + sDmaOff, sDmaSrc + sDmaOff, n);
     sDmaOff += n;
 }
 
@@ -358,7 +368,7 @@ static int directStart(uint32_t fseq) {
     if (count > MAX_TILES || (sWantKey && !(flags & 1))) return -1;
     const int field = (sMode & 8) ? (flags >> 1) & 1 : 0;
     if (flags & 1) sWantKey &= (sMode & 8) ? ~(1u << field) : 0;
-    io_write(ACK, fseq);
+    ioW(ACK, fseq);
     sP[b].count = count; sP[b].field = field; sP[b].tag = flags >> 8; sP[b].seq = fseq;
     sPCount++;
     if (!count) { sP[b].st = P_READY; sP[b].tReady = get_ticks(); return 1; }   /* nothing changed: still takes its vblank (480i: field order) */
@@ -460,8 +470,8 @@ int main(void) {
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));   /* no dirty CPU lines over what the RSP writes */
     expandSelfTest();
     yuvSelfTest(0); yuvSelfTest(1);
-    debugf("AUD buffer %d samples\n", audio_get_buffer_length());
-    PI_REGS[5] = 0x05; PI_REGS[6] = 0x02; PI_REGS[7] = 0x0F; PI_REGS[8] = 0x01;   /* 22.9 MB/s: needs the PI prefetch gateware */
+    LOG("AUD buffer %d samples\n", audio_get_buffer_length());
+    PI_REGS[5] = 0x10; piSlow();   /* lat 0x10 always; piFast() before each DMA read (~22.5 MB/s, PI prefetch gateware) */
     setMode(0);
     waitScreen("waiting for frames from the Mac");
 
@@ -501,7 +511,7 @@ int main(void) {
         /* watchdog: no new frame for 3 s (the Mac's streamer died or restarts) -> fresh display + audio state and
          * the waiting screen; the next frame brings the stream back */
         if (!idle && get_ticks() - lastFrame > TICKS_FROM_MS(3000)) {
-            debugf("WATCHDOG no frames for 3 s\n");
+            LOG("WATCHDOG no frames for 3 s\n");
             rspq_wait();
             display_close(); sMode = -1;
             setMode(0);
@@ -539,14 +549,14 @@ int main(void) {
         {   /* phase lock: the slack first, then its seq (a reader that sees the new seq has the new slack) */
             static uint32_t lastSlackSeq;
             if (sSlackSeq != lastSlackSeq) {
-                io_write(HDR + 0x28, sSlackUs); io_write(HDR + 0x24, sSlackSeq); lastSlackSeq = sSlackSeq;
+                ioW(HDR + 0x28, sSlackUs); ioW(HDR + 0x24, sSlackSeq); lastSlackSeq = sSlackSeq;
             }
         }
         {   /* latency probe: the Mac writes a counter at +0x30, the answer goes back like the JOY lines */
             static uint32_t lastPing;
             const uint32_t ping = io_read(HDR + 0x30);
             /* with the tick it was seen at: the Mac lines the two clocks up from the quickest round trips */
-            if (ping != lastPing) { debugf("PONG %lu %08lX\n", (unsigned long)ping, (unsigned long)(uint32_t)get_ticks()); lastPing = ping; }
+            if (ping != lastPing) { LOG("PONG %lu %08lX\n", (unsigned long)ping, (unsigned long)(uint32_t)get_ticks()); lastPing = ping; }
         }
         audioPump();
         const uint32_t seq = io_read(HDR + 4);
@@ -565,7 +575,7 @@ int main(void) {
             const uint32_t s2 = sWantKey ? seq : sApplied + 1;
             const int r = directStart(s2);
             if (r > 0) { applied += s2 - sApplied; sApplied = s2; }
-            else if (r < 0) io_write(ACK, sApplied | 0x80000000UL);
+            else if (r < 0) ioW(ACK, sApplied | 0x80000000UL);
             if (sApplied == seq || r < 0) last = seq;   /* r < 0: wait for the keyframe the ACK asks for */
             goto stats;
         }
@@ -579,7 +589,7 @@ int main(void) {
                 for (uint32_t s2 = sApplied + 1; ok && s2 <= seq; s2++) ok = applyTiles(SLOT0 + (s2 % SLOTS) * SLOT_STEP, w, h);
             }
             if (ok) { applied += seq - sApplied; sApplied = seq; sDirty = true; }
-            io_write(ACK, sApplied | (sWantKey ? 0x80000000UL : 0));
+            ioW(ACK, sApplied | (sWantKey ? 0x80000000UL : 0));
             /* !ok: waiting for the keyframe; the master (last good picture) stays on screen */
             last = seq;
             goto stats;
@@ -594,7 +604,7 @@ int main(void) {
             uint8_t *b = sIdx[seq & 1];
             const uint32_t n = len / 2;
             data_cache_hit_writeback_invalidate(b, n + 512);
-            dma_read(b, slot, n + 512);
+            piFast(), dma_read(b, slot, n + 512);
             surface_t src = surface_make_linear(b + 512, FMT_CI8, d->width, d->height);
             rdpq_attach(d, NULL);
             rdpq_set_mode_copy(false);
@@ -605,7 +615,7 @@ int main(void) {
             rdpq_detach_show();
         } else {
             /* framebuffers are uncached (KSEG1): no cache op, the DMA lands straight in RDRAM */
-            dma_read(d->buffer, slot, len);
+            piFast(), dma_read(d->buffer, slot, len);
             audioPump();
             display_show(d);
         }
@@ -621,16 +631,16 @@ int main(void) {
             sEvGap = TICKS_FROM_MS(500) + (uint64_t)(rand() % 16700) * TICKS_PER_SECOND / 1000000;
             sEvN = (sEvN + 1) & 0xFFFFFF; if (!sEvN) sEvN = 1;
             sEvT = now; sEvPending = sEvN;
-            debugf("EV %lu\n", (unsigned long)sEvN);
+            LOG("EV %lu\n", (unsigned long)sEvN);
         }
         if (now - t0 >= 5ULL * TICKS_PER_SECOND) {   /* log rarely: unread USB log output can wedge the SC64 */
             if (sFb) { shown = sVblPlaced; sVblPlaced = 0; }
             if (sE2EN) {
-                debugf("E2E %lu events: event -> frame on screen ms avg %.1f min %.1f max %.1f\n", (unsigned long)sE2EN,
+                LOG("E2E %lu events: event -> frame on screen ms avg %.1f min %.1f max %.1f\n", (unsigned long)sE2EN,
                        TICKS_TO_US(sE2ESum) / 1000.0f / sE2EN, TICKS_TO_US(sE2EMin) / 1000.0f, TICKS_TO_US(sE2EMax) / 1000.0f);
                 sE2ESum = 0; sE2EN = 0; sE2EMin = ~0ULL; sE2EMax = 0;
             }   /* direct: vblanks that placed a frame */
-            debugf("FPS %lu applied %lu seq %lu under %lu\n", (unsigned long)(shown / 5), (unsigned long)(applied / 5),
+            LOG("FPS %lu applied %lu seq %lu under %lu\n", (unsigned long)(shown / 5), (unsigned long)(applied / 5),
                    (unsigned long)last, (unsigned long)sAudUnder);
             shown = applied = 0; t0 = now;
         }
