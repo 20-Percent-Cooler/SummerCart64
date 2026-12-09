@@ -119,7 +119,7 @@ module n64_pi (
     assign n64_pi_ad = n64_pi_ad_oe ? n64_pi_ad_out : 16'hZZZZ;
 
     always_ff @(posedge clk) begin
-        n64_pi_ad_oe <= pi_reset && (pi_mode == PI_MODE_VALID) && !last_read && (read_port != PORT_NONE);
+        n64_pi_ad_oe <= pi_reset && (pi_mode == PI_MODE_VALID) && !pi_read && (read_port != PORT_NONE);   // one stage sooner: faster PI timings
         n64_pi_ad_out <= n64_pi_dq_out;
         n64_pi_dq_in <= n64_pi_ad;
     end
@@ -310,6 +310,11 @@ module n64_pi (
     logic [15:0] read_fifo_rdata;
 
     logic read_fifo_wait;
+    logic read_prefetched;
+    logic read_missed;
+    logic read_end;
+
+    always_comb read_end = (read_port == PORT_MEM) && pi_read && !last_read;   // /RD rising: the word was taken
 
     n64_pi_fifo read_fifo_inst (
         .clk(clk),
@@ -337,24 +342,34 @@ module n64_pi (
             read_fifo_wait <= 1'b0;
         end
 
-        if (read_port == PORT_MEM) begin
-            if (read_op) begin
-                if (read_fifo_empty) begin
-                    read_fifo_wait <= 1'b1;
-                    n64_scb.pi_debug_fifo_flags[0] <= 1'b1;
-                    if (read_fifo_wait) begin
-                        n64_scb.pi_debug_fifo_flags[1] <= 1'b1;
-                    end
-                end else begin
-                    read_fifo_read <= 1'b1;
-                    n64_pi_dq_out <= read_fifo_rdata;
+        // Prefetch: the next word is put on n64_pi_dq_out as soon as the FIFO has it and the last one was read
+        // (/RD rising), so it is already on the pins when /RD falls. Before this, the word was popped only after the
+        // synchronized /RD fall and reached the pins ~45-57 ns later: pwd 03 (64 ns) was the fastest clean timing.
+        // A read whose word wasn't there in time (/RD rose first) still uses that word up: the word is dropped when it
+        // arrives, so the rest of the burst stays in step (the old code also showed one wrong word and moved on).
+        if (reset || !pi_reset || alel_op || (read_port != PORT_MEM)) begin
+            read_prefetched <= 1'b0;
+            read_missed <= 1'b0;
+        end else begin
+            if (read_op && !read_prefetched) begin
+                read_fifo_wait <= 1'b1;
+                n64_scb.pi_debug_fifo_flags[0] <= 1'b1;
+                if (read_fifo_wait) begin
+                    n64_scb.pi_debug_fifo_flags[1] <= 1'b1;
                 end
             end
 
-            if (!read_fifo_empty && read_fifo_wait) begin
+            if (!read_fifo_empty && !read_fifo_read && read_missed && !read_end) begin
                 read_fifo_read <= 1'b1;
+                read_missed <= 1'b0;
+            end else if (!read_fifo_empty && !read_fifo_read && !read_missed && (!read_prefetched || read_end)) begin
+                read_fifo_read <= 1'b1;
+                read_prefetched <= 1'b1;
                 read_fifo_wait <= 1'b0;
                 n64_pi_dq_out <= read_fifo_rdata;
+            end else if (read_end) begin
+                read_missed <= read_missed || !read_prefetched;
+                read_prefetched <= 1'b0;
             end
         end
 
@@ -440,6 +455,7 @@ module n64_pi (
     logic load_starting_address;
     logic read_enabled;
     logic first_write_op;
+    logic read_stale;   // a read still in flight when a new address came: its word belongs to the old burst
 
     always_ff @(posedge clk) begin
         write_fifo_read <= 1'b0;
@@ -449,7 +465,12 @@ module n64_pi (
         if (reset || !pi_reset) begin
             mem_bus.request <= 1'b0;
             read_enabled <= 1'b0;
+            read_stale <= 1'b0;
         end else begin
+            if (alel_op && mem_bus.request && !mem_bus.write && !mem_bus.ack) begin
+                read_stale <= 1'b1;
+            end
+
             if (aleh_op) begin
                 starting_address[31:16] <= n64_pi_dq_in;
             end
@@ -484,7 +505,10 @@ module n64_pi (
 
             if (mem_bus.ack) begin
                 mem_bus.request <= 1'b0;
-                mem_bus.address[16:0] <= mem_bus.address[16:0] + 2'd2;
+                if (!read_stale) begin
+                    mem_bus.address[16:0] <= mem_bus.address[16:0] + 2'd2;
+                end
+                read_stale <= 1'b0;
             end
 
             if (end_op) begin
@@ -495,7 +519,7 @@ module n64_pi (
     end
 
     always_comb begin
-        read_fifo_write = !mem_bus.write && mem_bus.ack;
+        read_fifo_write = !mem_bus.write && mem_bus.ack && !read_stale;   // a stale word is dropped
         read_fifo_wdata = mem_bus.rdata;
         mem_bus.wmask = 2'b11;
     end

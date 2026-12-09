@@ -284,3 +284,44 @@ module n64_dd (
     end
 
 endmodule
+
+
+// 64DD support removed in this fork (no drive to emulate): every output is a constant, so synthesis drops the 64DD
+// registers and their read paths. n64_dd above is kept, unused, to make the change easy to undo (n64_top.sv).
+module n64_dd_none (
+    input clk,
+    input reset,
+
+    n64_reg_bus.dd reg_bus,
+
+    n64_scb.dd n64_scb,
+    dd_scb.dd dd_scb,
+
+    output logic irq
+);
+
+    always_comb begin
+        reg_bus.rdata = 16'd0;
+        n64_scb.dd_write = 1'b0;
+        n64_scb.dd_address = 7'd0;
+        n64_scb.dd_wdata = 16'd0;
+        irq = 1'b0;
+        dd_scb.hard_reset = 1'b0;
+        dd_scb.data = 16'd0;
+        dd_scb.cmd = 8'd0;
+        dd_scb.cmd_pending = 1'b0;
+        dd_scb.cmd_interrupt = 1'b0;
+        dd_scb.bm_start_pending = 1'b0;
+        dd_scb.bm_stop_pending = 1'b0;
+        dd_scb.bm_transfer_mode = 1'b0;
+        dd_scb.bm_transfer_blocks = 1'b0;
+        dd_scb.bm_pending = 1'b0;
+        dd_scb.bm_interrupt = 1'b0;
+        dd_scb.bm_interrupt_ack = 1'b0;
+        dd_scb.sector_num = 8'd0;
+        dd_scb.sector_size = 8'd0;
+        dd_scb.sector_size_full = 8'd0;
+        dd_scb.sectors_in_block = 8'd0;
+    end
+
+endmodule

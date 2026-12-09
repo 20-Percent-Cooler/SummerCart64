@@ -30,8 +30,9 @@
  *               Mac's USB writes at the same time, so the two add up (16-bit 320x240: 13.6 + 10.6 ms = 41 fps).
  * The Mac writes the frame into slot seq % 4, then the header. The N64 polls the header; a new seq is DMAed
  * straight into a free framebuffer and shown on the next vblank (frames the N64 can't keep up with are skipped).
- * The cartridge bus runs at lat 0x10, pwd 0x03, pgs 0x07, rls 0x02 (pibench: 16.4 MB/s, the fastest that reads clean;
- * pwd 02 / rls 01 read garbage).
+ * The cartridge bus runs at lat 0x05, pwd 0x02, pgs 0x0F, rls 0x01: pibench 22.9 MB/s, clean 5/5 with the PI prefetch
+ * gateware (n64_pi.sv, firmware v2.20.2-piprefetch2). Stock gateware is clean only to pwd 03 / rls 02 (16.4 MB/s), and
+ * the usb-overlap builds only to pwd 04 (14.6): on those, put the old line back (lat 0x10, pwd 0x04, pgs 0x07, rls 0x02).
  * Filters off at 640x240 (one pixel per output column); 320x240 needs FILTERS_RESAMPLE (libdragon asserts).
  */
 #include <libdragon.h>
@@ -460,7 +461,7 @@ int main(void) {
     expandSelfTest();
     yuvSelfTest(0); yuvSelfTest(1);
     debugf("AUD buffer %d samples\n", audio_get_buffer_length());
-    PI_REGS[5] = 0x10; PI_REGS[6] = 0x03; PI_REGS[7] = 0x07; PI_REGS[8] = 0x02;   /* 16.4 MB/s, the fastest clean */
+    PI_REGS[5] = 0x05; PI_REGS[6] = 0x02; PI_REGS[7] = 0x0F; PI_REGS[8] = 0x01;   /* 22.9 MB/s: needs the PI prefetch gateware */
     setMode(0);
     waitScreen("waiting for frames from the Mac");
 
