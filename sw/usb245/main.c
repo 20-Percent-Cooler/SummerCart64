@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <malloc.h>
 
 #define PI_REGS ((volatile uint32_t *)0xA4600000)
 /* Bus timing per direction (PI prefetch gateware): reads (the picture and audio DMAs) at pwd 02 / pgs 0F / rls 01, writes
@@ -99,14 +100,20 @@ static void audioPump(void) {
 }
 
 static int sMode = -1;
+static uint32_t sFbBytes;   /* the current display's framebuffers (back on the heap once it closes) */
 /* tiles mode: the whole picture, and one slot's payload */
 /* one master per field (480i: field 0 = even lines, 1 = odd; progressive uses [0]) */
-static uint8_t sMaster[2][640 * 240 * 4] __attribute__((aligned(64)));   /* RDP color image: 64-byte aligned;
-                                                                          * 16- or 32-bit pixels */
+/* The big buffers are allocated at boot (allocBuffers), sized to the RAM: 8 MB (Expansion Pak) gets every mode;
+ * 4 MB gets 16-bit tiles only (no 32-bit tiles, 24-bit wire, YUV, DCT: modeFits) */
+static bool sBigRam;
+#define EXP_WORDS (MAX_TILES * TILE_W * TILE_H)   /* sExp[i]: 640 x 240 RGBA8888 */
+#define PAY_BYTES(tb) (8 + MAX_TILES * 2 + 8 + MAX_TILES * (tb))
+static uint8_t *sMaster[2];   /* RDP color image: 64-byte aligned; 16- or 32-bit pixels, 640 x 240 */
 /* two payload buffers: the RDP may still be reading one while the next frame is DMAed into the other */
-static uint8_t sPay[2][8 + MAX_TILES * 2 + 8 + MAX_TILES * TILE_BYTES_MAX] __attribute__((aligned(16)));
+static uint8_t *sPay[2];   /* PAY_BYTES(TILE_BYTES_MAX) with the Pak, PAY_BYTES(16-bit tile) without */
 /* 24-bit wire (mode bit 5): tiles arrive as packed RGB (384 bytes), the CPU expands them to RGBA8888 here */
-static uint32_t sExp[2][MAX_TILES * TILE_W * TILE_H] __attribute__((aligned(16)));
+static uint32_t *sExp[2];   /* EXP_WORDS each; NULL without the Pak */
+static void expInval(void) { for (int i = 0; i < 2; i++) if (sExp[i]) data_cache_hit_writeback_invalidate(sExp[i], EXP_WORDS * 4); }
 static rspq_syncpoint_t sPaySync[2];
 DEFINE_RSP_UCODE(rsp_expand);
 static uint32_t sExpOvl;   /* rspq overlay id of rsp_expand */
@@ -142,7 +149,7 @@ static void expandSelfTest(void) {
     }
     sExpCmd = bad[1] ? 0 : 1;
     LOG("EXP scalar %lu us bad %d | vector %lu us bad %d -> using %s\n", us[0], bad[0], us[1], bad[1], sExpCmd ? "vector" : "scalar");
-    data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+    expInval();
 }
 
 /* Boot self-test of the RSP YUV command (rsp_expand.S BlitYuvCmd) against a float reference: 4 tiles of a pattern,
@@ -185,7 +192,7 @@ static void yuvSelfTest(int is422) {
     }
     sYuvBad[is422] = bad;
     LOG("YUV%s test: %d bad px, worst error %d, %lu us for %d tiles\n", is422 ? "422" : "420", bad, worst, us, NT);
-    data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+    expInval();
 }
 /* Controller 1, read every main-loop pass (~1 ms) instead of once a frame (libdragon's joypad: up to 16.7 ms old):
  * a raw Joybus "N64 controller read" (command 0x01, 4 bytes back) queued with joybus_exec_async, which runs it in
@@ -316,7 +323,7 @@ static bool sRspBlit;   /* direct mode drawn by the RSP (16-bit tiles, 24-bit wi
                  * field, the next queued) while one waits for its zone: with 3 the next DMA waited on the RSP and L
                  * fields missed their zone */
 static int sNpb = 3;
-static uint8_t sPayD[8 + MAX_TILES * 2 + 8 + MAX_TILES * 176] __attribute__((aligned(16)));   /* the largest DCT payload (L) */
+static uint8_t *sPayD;   /* PAY_BYTES(176): the largest DCT payload (L); NULL without the Pak */
 enum { P_DMA, P_READY };
 static struct { int st; uint32_t count; int field; int prof; uint32_t tag, seq, off, ncopy; uint64_t tReady; } sP[NPB];
 /* prof: DCT profile; off: payload bytes before the index list (8, or 16 + 8 per copy); ncopy: tile copies */
@@ -337,7 +344,17 @@ static int sPHead, sPCount;
 /* --dct S|M (mode bits 8/9): fixed-length DCT tiles (dct.py has the format). When a frame's DMA is done the RSP
  * decodes its tiles (rsp_dct.S, tile code from gen_dct.py) into sDec: Y 8 x 16 bytes, then 8 rows of U and V
  * (planar, PERM lane order), which the RSP YUV blit takes with a0 bits 20 + 21. rspq runs the two in order. */
-static uint8_t sDec[NPB][MAX_TILES * 256] __attribute__((aligned(16)));
+static uint8_t *sDec[NPB];   /* MAX_TILES * 256 each; NULL without the Pak */
+/* Half-resolution tiles (480i --dct, index bit 15, after the full tiles): one DCT tile for a 32 x 16 area (2 x 2
+ * tiles, top-left tile index). DctBlitCmd decodes them into a 320 x 120 half-size picture of the field (pitch
+ * HALF_PITCH), then the RDP draws each run of them 2x (point sampling) into the field. One per payload buffer. */
+#define HALF_PITCH (320 * 4)
+static uint8_t *sHalf[NPB];   /* 320 x 120 RGBA8888 each; NULL without the Pak */
+static uint32_t sHalfN;       /* half tiles placed (log) */
+static uint32_t sBadIdx;      /* tile indices out of range (logged once) */
+/* their RSP destination list: its own array, as DctBlitCmd DMAs the list in (8-byte aligned RDRAM address; a tail
+ * of sDst starting at an odd tile count was not, and the RSP wrote tiles to wrong addresses) */
+static uint32_t sDstH[NPB][MAX_TILES / 4] __attribute__((aligned(16)));
 
 static bool sNeedDec[NPB];   /* frame b's tiles are in, not decoded yet */
 /* 480i split fields + DCT: decode and blit in one RSP command (DctBlitCmd), the decoded tiles never leave DMEM. A
@@ -461,7 +478,7 @@ static void dctBench(void) {
         uint32_t *src = sExp[1], *dst = sExp[0];
         for (uint32_t i = 0; i < 640 * 240; i++) src[i] = i * 2654435761u;
         memset(dst, 0, 640 * 240 * 4);
-        data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+        expInval();
         for (uint32_t k = 0; k < 80; k++) {
             const uint32_t t = 40 + k, x = (t % 40) * 16, y = (t / 40) * 8;
             const int dx = (k & 1) ? 3 : -2, dy = (k & 1) ? 1 : -1;
@@ -481,7 +498,7 @@ static void dctBench(void) {
         }
         sCopyBad = bad;
     }
-    data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+    expInval();
 }
 
 static int sMaxPend = NPB;   /* frames waiting for their vblank: header +0x0C from the Mac (--ahead), 1..NPB */
@@ -523,9 +540,8 @@ static void directReset(void) {
 
 static void directSetup(void) {
     sPayP[0] = sPay[0]; sPayP[1] = sPay[1];
-    sPayP[2] = sMaster[0];   /* 1.2 MB: room for the largest payload (32-bit: 617 KB) */
+    sPayP[2] = sMaster[0];   /* allocBuffers sizes it for the largest payload too */
     sPayP[3] = sPayD;
-    _Static_assert(sizeof(sPay[0]) <= sizeof(sMaster), "a payload fits in the masters");
 }
 
 /* Start the async DMA of tiles frame `fseq`; 1 = started, 0 = no free buffer yet (retry), -1 = a delta while a
@@ -559,6 +575,32 @@ static int directStart(uint32_t fseq) {
     sDmaB = b; sDmaDst = sPayP[b]; sDmaSrc = slot; sDmaOff = 0; sDmaLen = sP[b].off + idxBytes + count * wireTile; sDmaT0 = get_ticks();
     dmaPump();
     return 1;
+}
+
+/* Draw buffer b's half tiles (top-left tile indices | 0x8000, ascending) 2x into the field: one blit per run of
+ * neighbours on a row. The RDP runs behind the RSP's decode in the queue (same rspq), so the half picture is in. */
+static void halfDraw(int b, const uint16_t *h, uint32_t n, int field) {
+    const uint32_t cols = sFb->width / TILE_W;
+    surface_t dst = surface_make_linear((uint8_t *)sFb->buffer + field * FIELD_BYTES, FMT_RGBA32, sFb->width, 240);
+    surface_t src = surface_make_linear(sHalf[b], FMT_RGBA32, 320, 120);
+    rdpq_attach(&dst, NULL);
+    rdpq_set_mode_standard();
+    rdpq_mode_filter(FILTER_BILINEAR);   /* soft, like motion blur (point sampling made 2 x 2 blocks) */
+    rdpq_mode_dithering(DITHER_NONE_NONE);
+    for (uint32_t i = 0; i < n;) {
+        const uint32_t u = h[i] & 0x7FFF, ty = u / cols, tx = u % cols;
+        uint32_t j = i + 1;
+        while (j < n && (uint32_t)(h[j] & 0x7FFF) == u + 2 * (j - i) && tx + 2 * (j - i) < cols) j++;
+        const uint32_t sx = tx / 2 * TILE_W, sy = ty / 2 * TILE_H, sw = (j - i) * TILE_W;
+        if ((tx | ty) & 1 || sx + sw > 320 || sy + TILE_H > 120) {   /* not a 2 x 2 group's top-left: skip it */
+            LOG("half tile %lu: bad position\n", (unsigned long)u);
+        } else {
+            surface_t sub = surface_make_sub(&src, sx, sy, sw, TILE_H);
+            rdpq_tex_blit(&sub, tx * TILE_W, ty * TILE_H, &(rdpq_blitparms_t){ .scale_x = 2.0f, .scale_y = 2.0f, .filtering = true });
+        }
+        i = j;
+    }
+    rdpq_detach();
 }
 
 /* Advance the pipeline; `zone` = the beam just entered the placement zone */
@@ -603,12 +645,32 @@ static void directAdvance(bool zone) {
         const bool split = il && sFieldBase;   /* 480i split fields (fieldVi): one field = one half */
         const uint32_t pitch = sFb->stride * (il && !split ? 2 : 1), cols = sFb->width / TILE_W;
         const uint32_t fb = PhysicalAddr(sFb->buffer) + (split ? sP[b].field * FIELD_BYTES : il ? sP[b].field * sFb->stride : 0);
-        for (uint32_t i = 0; i < count; i++)   /* the RSP has no multiply / divide */
-            sDst[b][i] = fb + (idx[i] / cols) * TILE_H * pitch + (idx[i] % cols) * TILE_W * BPP();
+        uint32_t nh = 0;   /* half tiles (fused only): the last nh of the list */
+        for (uint32_t i = 0; i < count; i++) {   /* the RSP has no multiply / divide */
+            const uint32_t t = idx[i];
+            if ((t & 0x8000) && dctFused()) {   /* into the half-size picture: tile (x, y) even -> (x / 2, y / 2) */
+                uint32_t u = t & 0x7FFF;
+                if (u >= cols * (240 / TILE_H) || ((u % cols) | (u / cols)) & 1) { if (!sBadIdx++) LOG("half tile index %lu bad\n", (unsigned long)u); u = 0; }
+                if (nh < MAX_TILES / 4) sDstH[b][nh++] = PhysicalAddr(sHalf[b]) + (u / cols / 2) * TILE_H * HALF_PITCH + (u % cols / 2) * TILE_W * 4;
+            } else if (t < cols * (240 / TILE_H)) {
+                sDst[b][i] = fb + (t / cols) * TILE_H * pitch + (t % cols) * TILE_W * BPP();
+            } else {   /* a bad index: into a spare buffer (the second master: unused while drawing directly), never
+                        * past the framebuffer */
+                if (!sBadIdx++) LOG("tile index %lu out of range\n", (unsigned long)t);
+                sDst[b][i] = PhysicalAddr(sMaster[sMaster[1] ? 1 : 0]);
+            }
+        }
         data_cache_hit_writeback(sDst[b], count * 4);
-        if (dctFused())
-            rspq_write(sDctOvl, 1, pitch | ((uint32_t)sP[b].prof << 16), PhysicalAddr(sPayP[b] + sP[b].off + idxBytes), PhysicalAddr(sDst[b]), count);
-        else
+        if (nh) data_cache_hit_writeback(sDstH[b], nh * 4);
+        if (dctFused()) {
+            const uint32_t nf = count - nh, pay = PhysicalAddr(sPayP[b] + sP[b].off + idxBytes);
+            if (nf) rspq_write(sDctOvl, 1, pitch | ((uint32_t)sP[b].prof << 16), pay, PhysicalAddr(sDst[b]), nf);
+            if (nh) {
+                rspq_write(sDctOvl, 1, HALF_PITCH | ((uint32_t)sP[b].prof << 16), pay + nf * kDctBytes[sP[b].prof], PhysicalAddr(sDstH[b]), nh);
+                halfDraw(b, idx + nf, nh, sP[b].field);
+                sHalfN += nh;
+            }
+        } else
         rspq_write(sExpOvl, (sMode & 64) ? 4 : (sMode & 32) ? 2 : 3, pitch | ((sMode & 128) ? 1u << 20 : 0) | ((sMode & 256) ? 3u << 20 : 0),
                    (sMode & 256) ? PhysicalAddr(sDec[b]) : PhysicalAddr(sPayP[b] + sP[b].off + idxBytes),
                    PhysicalAddr(sDst[b]), count);
@@ -631,7 +693,44 @@ static void directAdvance(bool zone) {
 }
 
 /* 8-bit frames: palette (512 bytes) + indices, two buffers so the next DMA can't land under the RDP's blit */
-static uint8_t sIdx[2][640 * 240 + 512] __attribute__((aligned(16)));
+static uint8_t *sIdx[2];   /* 640 * 240 + 512 each */
+
+static void *bufAlloc(uint32_t n, uint32_t align) {
+    void *p = memalign(align, n);
+    if (!p) LOG("RAM: no room for %lu bytes\n", (unsigned long)n);
+    assertf(p, "out of memory: %lu bytes", (unsigned long)n);
+    return p;
+}
+
+static void allocBuffers(void) {
+    sBigRam = is_memory_expanded();
+    const uint32_t pay = PAY_BYTES(sBigRam ? TILE_BYTES_MAX : TILE_W * TILE_H * 2);
+    for (int i = 0; i < 2; i++) sPay[i] = bufAlloc(pay, 16);
+    if (sBigRam) {
+        for (int i = 0; i < 2; i++) { sMaster[i] = bufAlloc(640 * 240 * 4, 64); sExp[i] = bufAlloc(EXP_WORDS * 4, 16); }
+        sPayD = bufAlloc(PAY_BYTES(176), 16);
+        for (int i = 0; i < NPB; i++) sDec[i] = bufAlloc(MAX_TILES * 256, 16);
+        for (int i = 0; i < NPB; i++) { sHalf[i] = bufAlloc(HALF_PITCH * 120, 64); data_cache_hit_writeback_invalidate(sHalf[i], HALF_PITCH * 120); }
+    } else {   /* 16-bit tiles are always drawn directly (RSP): the master only lends its room to payload 2 */
+        sMaster[0] = bufAlloc(pay > 640 * 240 * 2 ? pay : 640 * 240 * 2, 64);
+    }
+    for (int i = 0; i < 2; i++) sIdx[i] = bufAlloc(640 * 240 + 512, 16);
+    expInval();   /* no dirty CPU lines over what the RSP writes */
+    heap_stats_t h; sys_get_heap_stats(&h);
+    LOG("RAM %d MB (%s), heap free %d KB\n", get_memory_size() >> 20,
+        sBigRam ? "Expansion Pak: all modes" : "no Expansion Pak: 16-bit modes only", (h.total - h.used) >> 10);
+}
+
+/* Without the Pak: 32-bit tiles, 24-bit wire, YUV and DCT have no buffers; other modes need room for their
+ * framebuffers (the current display's come back when it closes) */
+static bool modeFits(int mode) {
+    if (sBigRam) return true;
+    if ((mode & (32 | 64 | 256)) || ((mode & 4) && (mode & 16))) return false;
+    const uint32_t w = (mode & 9) ? 640 : 320, h = (mode & 8) ? 480 : 240, bpp = (mode & 16) ? 4 : 2;
+    const uint32_t nfb = (mode & 4) ? 1 : 3;   /* 16-bit tiles: direct, one framebuffer */
+    heap_stats_t hs; sys_get_heap_stats(&hs);
+    return w * h * bpp * nfb + 64 * 1024 <= (uint32_t)(hs.total - hs.used) + sFbBytes;
+}
 
 /* 480i drawn by the RSP: the 640x480 framebuffer is used as two 640x240 field buffers (field 0 = first half), not
  * line-interleaved, so a tile is one strided DMA (the interleaved pitch, 2 lines, is too long for the RSP's DMA and
@@ -659,6 +758,7 @@ static void setMode(int mode) {
                  (mode & 16) ? DEPTH_32_BPP : DEPTH_16_BPP, direct ? 1 : 3, GAMMA_NONE,
                  (mode & 1) ? FILTERS_DISABLED : FILTERS_RESAMPLE);   /* libdragon: DISABLED only above 320 wide */
     sMode = mode;
+    sFbBytes = ((mode & 9) ? 640u : 320u) * ((mode & 8) ? 480u : 240u) * ((mode & 16) ? 4u : 2u) * (direct ? 1u : 3u);
     sNpb = (mode & 256) ? 4 : 3;
     if (direct) {   /* the one framebuffer: cleared, shown, then drawn into directly */
         directSetup();
@@ -689,9 +789,11 @@ int main(void) {
     rdpq_init();
     sExpOvl = rspq_overlay_register(&rsp_expand);
     sDctOvl = rspq_overlay_register(&rsp_dct);
-    data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));   /* no dirty CPU lines over what the RSP writes */
-    expandSelfTest();
-    yuvSelfTest(0); yuvSelfTest(1); for (int P = 0; P < 3; P++) dctSelfTest(P); for (int P = 0; P < 3; P++) fusedSelfTest(P); dctBench();
+    allocBuffers();
+    if (sBigRam) {   /* the self-tests and benches use the Pak-only buffers (and test Pak-only modes) */
+        expandSelfTest();
+        yuvSelfTest(0); yuvSelfTest(1); for (int P = 0; P < 3; P++) dctSelfTest(P); for (int P = 0; P < 3; P++) fusedSelfTest(P); dctBench();
+    }
     LOG("AUD buffer %d samples\n", audio_get_buffer_length());
     PI_REGS[5] = 0x10; piSlow();   /* lat 0x10 always; piFast() before each DMA read (~22.5 MB/s, PI prefetch gateware) */
     setMode(0);
@@ -790,6 +892,18 @@ int main(void) {
             sMaxPend = (n >= 1 && n <= 3) ? (int)n : 3;   /* <= 3 (the Mac's --ahead): the 4th DCT buffer is for the RSP */
             sCatchUp = ah & 0x100;
         }
+        if (!modeFits(mode)) {   /* no Expansion Pak: say so on screen and to the Mac (stream.py stops on NEEDPAK) */
+            static int shownFor = -1;
+            static uint64_t logT;
+            if (shownFor != mode) {
+                shownFor = mode;
+                if (sMode != 0) { if (sMode >= 0) { directReset(); rspq_wait(); display_close(); } sMode = -1; setMode(0); }
+                waitScreen("this stream needs the Expansion Pak");
+            }
+            if (get_ticks() - logT > TICKS_FROM_MS(1000)) { logT = get_ticks(); LOG("NEEDPAK mode %d: RAM %d MB\n", mode, get_memory_size() >> 20); }
+            last = seq;
+            goto stats;
+        }
         setMode(mode);
         /* tiles: read + place the changed tiles first (no framebuffer needed), then wait for a framebuffer */
         if ((mode & 4) && sFb) {   /* direct: one frame in flight at a time; the rest on later passes */
@@ -869,7 +983,8 @@ int main(void) {
             if (sDmaN) LOG("payload DMA: %lu frames, avg %lu us %lu KB (%lu KB/ms), max %lu us\n", (unsigned long)sDmaN,
                 (unsigned long)(sDmaUsSum / sDmaN), (unsigned long)(sDmaBytes / sDmaN / 1024),
                 (unsigned long)(sDmaUsSum ? sDmaBytes * 1000 / 1024 / sDmaUsSum : 0), (unsigned long)sDmaUsMax);
-            LOG("zones: empty %lu not-ready %lu parity %lu | DMA waited on RSP %lu\n", (unsigned long)sZoneEmpty, (unsigned long)sZoneNotReady, (unsigned long)sZoneParity, (unsigned long)sBufWait);
+            LOG("zones: empty %lu not-ready %lu parity %lu | DMA waited on RSP %lu | half tiles %lu\n", (unsigned long)sZoneEmpty, (unsigned long)sZoneNotReady, (unsigned long)sZoneParity, (unsigned long)sBufWait, (unsigned long)sHalfN);
+            sHalfN = 0;
             sZoneEmpty = sZoneNotReady = sZoneParity = sBufWait = 0;
             sDmaN = 0; sDmaUsSum = 0; sDmaBytes = 0; sDmaUsMax = 0;
             shown = applied = 0; t0 = now;

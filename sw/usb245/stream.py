@@ -101,6 +101,16 @@ def main():
     ap.add_argument("--fast-tol", type=int, default=16, metavar="N",
                     help="480i --dct L/M, a field over budget: leave out tiles that changed by <= 8, 12 ... N steps "
                          "before dropping to a cheaper profile (default 16; 0 = off: straight to the cheaper profile)")
+    ap.add_argument("--half", type=int, default=0, choices=(0, 1),
+                    help="480i --dct: over the N64's budget, 2 x 2 tiles that all changed go as one half-resolution "
+                         "tile (the N64 doubles it): about one tile's decode for four; they sharpen again once "
+                         "the motion calms (default 0: in testing)")
+    ap.add_argument("--half-cost", type=int, default=2, choices=(1, 2, 3),
+                    help="--half: a half tile's share of the N64's per-field tile budget (decode + the RDP's 2x draw; "
+                         "default 2)")
+    ap.add_argument("--half-min", type=int, default=24,
+                    help="--half: only 2 x 2 tiles whose every tile changed by more than this (largest channel step, "
+                         "0-255) go half resolution (default 24: real motion, not small changes)")
     ap.add_argument("--copies", type=int, default=1, choices=(0, 1),
                     help="480i --dct: tiles that are the N64's last picture shifted (pans) go as copies (the RSP copies "
                          "4.7 us a tile vs ~15 for DCT); 0 = off")
@@ -221,6 +231,12 @@ def main():
             *lines, log = log.split(b"\n")
             for l in lines:
                 t = l.decode("ascii", "replace").strip()
+                if t.startswith("NEEDPAK"):  # the ROM has 4 MB: this mode's buffers don't fit (main.c modeFits)
+                    print("N64:", t, flush=True)
+                    print("stream: this N64 has no Expansion Pak (4 MB). Without it the ROM streams 16-bit tiles only:\n"
+                          "  no --rgb32 / --rgb24 tiles, --yuv, --yuv422 or --dct. Try --tiles --rgb16 (240p or 480i), or fit the Pak.",
+                          file=sys.stderr, flush=True)
+                    os._exit(3)
                 if t.startswith("EV "):      # end-to-end test event: answer in the very next frame
                     if a.e2e: echo[0] = int(t[3:])
                     continue
@@ -263,7 +279,7 @@ def main():
     held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
     stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
     tiles_sent = 0
-    prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
+    prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]; half_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
     last_ack = [0x80000000]
 
     # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
@@ -421,6 +437,24 @@ def main():
                 # a copy costs the RSP 4.7 us against ~15 for a DCT tile: the DCT budgets shrink by that time
                 bscale = max(0.0, 1 - ncp * 4.7 / 14300)
                 lim = int(lim * bscale)
+        hg, hk = None, 0
+        t_hi = max([t for t in (8, 12) if a.tol < t <= a.fast_tol], default=None) if tmag is not None else None
+        big = (ch & (tmag > t_hi)) if t_hi is not None else ch   # what the profile's own tolerance steps keep
+        if a.half and lim and not key and tmag is not None and (big | stale[field]).sum() > lim and rows % 2 == 0 and cols % 2 == 0:
+            # still over the budget: 2 x 2 tiles that all changed (most changed first) as one half-resolution tile
+            # each (the N64 decodes one tile into a half-size picture and the RDP doubles it): ~1 tile's decode for
+            # 4, so each saves ~3; they are blurred, so they differ from the source and sharpen again as it calms
+            g4 = (big & (tmag > a.half_min)).reshape(rows // 2, 2, cols // 2, 2).all(axis=(1, 3)) & ~stale[field].reshape(rows // 2, 2, cols // 2, 2).any(axis=(1, 3))
+            hk = min(int(g4.sum()), -(-(int((big | stale[field]).sum()) - lim) // (4 - a.half_cost)))
+            if hk > 0:
+                gm = np.where(g4, tmag.reshape(rows // 2, 2, cols // 2, 2).min(axis=(1, 3)).astype(np.int32), -1)
+                hg = np.zeros(g4.size, bool); hg[np.argsort(gm.ravel(), kind="stable")[::-1][:hk]] = True
+                hg = hg.reshape(g4.shape)
+                cover = np.repeat(np.repeat(hg, 2, 0), 2, 1)
+                held[field][cover] = 0
+                ch = ch & ~cover; lim -= hk * a.half_cost; half_n[0] += hk
+            else:
+                hk = 0
         if lim and ch.sum() > lim and a.dct in ("L", "M") and tmag is not None and a.fast_tol > a.tol:
             # over the budget in motion: first leave out the tiles that changed least (a small step is invisible
             # while things move; they follow once the picture calms down), then a cheaper profile. The profile
@@ -429,7 +463,7 @@ def main():
             steps = [(a.dct, t) for t in ts[:2]] + ([("M", t) for t in ts[:2]] if a.dct == "L" else []) + [("S", t) for t in ts[1:]]
             for pf, t in steps:
                 c2 = (ch & (tmag > t)) | stale[field]
-                bud = max(lim, int(a.max_tiles_s * bscale)) if pf == "S" else int(BUDGET[pf] * bscale)
+                bud = max(lim, int(a.max_tiles_s * bscale) - hk * a.half_cost) if pf == "S" else int(BUDGET[pf] * bscale) - hk * a.half_cost
                 if c2.sum() <= bud:
                     held[field][ch & ~c2] += 1
                     ch = c2; lim = bud; fast_n[0] += 1
@@ -439,9 +473,9 @@ def main():
         if lim and ch.sum() > lim and a.dct in ("L", "M") and a.max_tiles_s:
             # over the budget: the whole field as the next cheaper profile that takes all of it (L -> M -> S)
             if a.dct == "L" and ch.sum() <= int(BUDGET["M"] * bscale):
-                prof = "M"; lim = int(BUDGET["M"] * bscale); prof_m[0] += 1
+                prof = "M"; lim = int(BUDGET["M"] * bscale) - hk * a.half_cost; prof_m[0] += 1
             else:
-                prof = "S"; lim = max(lim, int(a.max_tiles_s * bscale)); prof_s[0] += 1
+                prof = "S"; lim = max(lim, int(a.max_tiles_s * bscale) - hk * a.half_cost); prof_s[0] += 1
         if lim and ch.sum() > lim:
             # over the N64's budget: a key's pending tiles first (top rows first), then the most changed tiles
             # (largest channel step in the tile); a tile held back gains priority each time so none waits for long
@@ -462,6 +496,14 @@ def main():
             ch = sel
         if lim: held[field][ch] = 0; stale[field][ch] = False
         idx = np.flatnonzero(ch).astype(">u2")
+        Hs = None
+        if hg is not None:   # half tiles last (top-left tile index | 0x8000, ascending), pixels 2 x 2 averaged
+            gy, gx = np.nonzero(hg)
+            idx = np.concatenate([idx, ((2 * gy * cols + 2 * gx) | 0x8000)]).astype(">u2")   # (concatenate: native order)
+            q = v.reshape(rows // 2, TH, 2, cols // 2, TW, 2)[gy, :, :, gx].astype(np.uint32)   # k x 8 x 2 x 16 x 2
+            q = q.transpose(0, 1, 3, 2, 4).reshape(len(gy), TH, TW, 4)
+            ch8 = [np.rint(((q >> sh) & 255).mean(-1)).astype(np.uint32) for sh in (24, 16, 8)]
+            Hs = (ch8[0] << 24) | (ch8[1] << 16) | (ch8[2] << 8) | 0xFF                        # k x 8 x 16
         n = len(idx)
         ib = idx.tobytes(); ib += bytes((-len(ib)) % 8)
         if key and not lim: mirror[field] = v.copy()
@@ -469,8 +511,12 @@ def main():
             mv = mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)
             if cpy is not None: mv[cpy[0]] = cpy[1][cpy[0]]   # copies: the old picture, shifted (St is a copy)
             mv[ch] = T[ch]
+            if Hs is not None:   # the doubled half tiles (the RDP filters them: close enough; they get resent sharp)
+                up = np.repeat(np.repeat(Hs, 2, 1), 2, 2)                                      # k x 16 x 32
+                for i, (y0, x0) in enumerate(zip(gy, gx)):
+                    mirror[field][y0 * 2 * TH:(y0 + 1) * 2 * TH, x0 * 2 * TW:(x0 + 1) * 2 * TW] = up[i]
         tiles_sent += n
-        if a.yuv: body = yuv_tiles(T[ch], prof)
+        if a.yuv: body = yuv_tiles(T[ch], prof) + (yuv_tiles(Hs, prof) if Hs is not None else b"")
         elif a.rgb24: body = np.ascontiguousarray(T[ch].astype(">u4").view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
         else: body = T[ch].astype(">u4" if a.rgb32 else ">u2").tobytes()
         cs = b""
@@ -596,7 +642,7 @@ def main():
                 raise SystemExit(1)     # run.sh starts a fresh process
         n += 1
         if time.time() - t0 >= 5:
-            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}, half {half_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
             print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
                   " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
             if lk["sl"]:
@@ -622,7 +668,7 @@ def main():
                   f"{1000 * pmax['late']:.1f}, > 4 ms {pmax['n_late']}", flush=True)
             for k in pmax: pmax[k] = 0
             for k in prof: prof[k] = 0.0
-            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0
+            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0; half_n[0] = 0
             n, t0 = 0, time.time()
 
 

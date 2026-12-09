@@ -5,8 +5,8 @@ frames around that moment as PNGs.
 
   grabwatch.py <stream.log> [--button Z] [--out ~/Movies/grabs]
 
-Saves 3 frames: as the press arrived, +100 ms, +200 ms (the capture card lags the screen by ~50-100 ms,
-so the 2nd one is usually the moment you saw). Prints the paths on stdout.
+Saves the last 1.2 s before the press (+0.2 s after) at the ring's rate: press right after you see something.
+Prints the folder on stdout ("GRAB <folder> <n> frames").
 """
 import argparse, collections, os, subprocess, threading, time
 import numpy as np
@@ -51,14 +51,12 @@ def to_png(buf, path):
 
 def grab(t_press):
     time.sleep(0.35)
-    with lock: frames = list(ring)
-    stamp = time.strftime("%H%M%S")
-    paths = []
-    for k, dt in enumerate((0.0, 0.1, 0.2)):
-        tt, buf = min(frames, key=lambda f: abs(f[0] - (t_press + dt)))
-        path = os.path.join(a.out, f"grab-{stamp}-{k}.png")
-        to_png(buf, path); paths.append(path)
-    print("GRAB", " ".join(paths), flush=True)
+    with lock: frames = [f for f in ring if t_press - 1.2 <= f[0] <= t_press + 0.2]
+    d = os.path.join(a.out, "grab-" + time.strftime("%H%M%S"))
+    os.makedirs(d, exist_ok=True)
+    for k, (tt, buf) in enumerate(frames):
+        to_png(buf, os.path.join(d, f"{k:02d}_{tt - t_press:+.2f}s.png"))
+    print("GRAB", d, len(frames), "frames", flush=True)
 
 threading.Thread(target=capture, daemon=True).start()
 print(f"grab: watching {a.log} for {a.button}, saving to {a.out}", flush=True)

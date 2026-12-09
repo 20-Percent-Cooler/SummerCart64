@@ -7,6 +7,8 @@ PY=${PY:-python3}
 trap 'exit 0' INT
 while true; do
     "$PY" -u "$HERE/stream.py" "$@"
-    echo "run.sh: stream.py exited ($?), restarting in 2 s" >&2
+    rc=$?
+    [ $rc -eq 3 ] && { echo "run.sh: the N64 can't show this mode (no Expansion Pak): not restarting" >&2; exit 3; }
+    echo "run.sh: stream.py exited ($rc), restarting in 2 s" >&2
     sleep 2
 done
