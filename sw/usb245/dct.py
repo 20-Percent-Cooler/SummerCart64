@@ -14,8 +14,10 @@ Tile: the Y0, Y1, U, V blocks, back to back.
 decode() does the same integer maths as the RSP decoder (rsp_dct.inc, written by gen_dct.py), bit for bit."""
 import numpy as np
 
-# profile: (luma B, luma N, chroma B, chroma N). M: 96 bytes a tile, S: 64.
-PROFILES = {"M": (4, 8, 2, 5), "S": (2, 5, 1, 4)}
+# profile: (luma B, luma N, chroma B, chroma N). M: 96 bytes a tile, S: 64, L: 176 (every luma coefficient, 10 dB
+# above M; chroma 2 dB above M). S's chroma = M's (same 16 bytes as (1, 4), 2 dB better, shares the RSP routine).
+# The order is the RSP's profile number (0 M, 1 S, 2 L).
+PROFILES = {"M": (4, 8, 2, 5), "S": (2, 5, 2, 5), "L": (8, 14, 4, 6)}
 
 _k = np.arange(8)
 _C = np.sqrt(2 / 8) * np.cos((2 * _k[None, :] + 1) * _k[:, None] * np.pi / 16)

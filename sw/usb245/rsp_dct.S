@@ -7,10 +7,10 @@
     .data
 
     RSPQ_BeginOverlayHeader
-        RSPQ_DefineCommand DctCmd, 16           # 0x0: a0 bit 0 = profile S (else M), a1 = src RDRAM (tiles),
+        RSPQ_DefineCommand DctCmd, 16           # 0x0: a0 = profile (0 M, 1 S, 2 L), a1 = src RDRAM (tiles),
                                                 #      a2 = dst RDRAM (256 bytes a tile), a3 = tiles
         RSPQ_DefineCommand DctBlitCmd, 16       # 0x1: decode + YUV blit to RGBA8888 in one: a0 low 16 bits =
-                                                #      framebuffer pitch, bit 16 = profile S; a1 = src tiles, a2 = u32
+                                                #      framebuffer pitch, bits 16-17 = profile; a1 = src tiles, a2 = u32
                                                 #      RDRAM address per tile (top-left pixel), a3 = tiles
     RSPQ_EndOverlayHeader
 
@@ -25,8 +25,10 @@ YUVK:   .half 22970, 22970, 22970, 22970, 22970, 22970, 22970, 22970          # 
 
     .bss
     .align 4
-BUF_IN:  .ds.b 384                               # DctCmd: 2 halves of 2 tiles (M: 96 bytes each); DctBlitCmd: 2
-                                                 # halves of 1 tile at 0 / 128
+BUF_IN:  .ds.b 704                               # DctCmd: 2 halves of 2 tiles (L: 176 bytes each); DctBlitCmd: 2
+                                                 # halves of 1 tile at 0 / 256
+    .align 4
+DCTCUR:  .ds.b 16                                # this command's row of DCTP (gen_dct.py): read by DctTile
     .align 4
 BUF_DEC: .ds.b 256                               # DctBlitCmd: the decoded tile
     .align 4
@@ -45,12 +47,13 @@ DctCmd:
     move v1, ra
     li t1, %lo(DCTK)
     lqv $v24, 0,t1                              # constants
-    andi a0, a0, 1
-    li k0, 96                                   # bytes per tile in (dct.tile_bytes)
-    beqz a0, 1f
-    nop
-    li k0, 64
-1:
+    andi t1, a0, 3
+    sll t1, t1, 4
+    addiu t1, t1, %lo(DCTP)
+    lqv $v15, 0,t1
+    li t1, %lo(DCTCUR)
+    sqv $v15, 0,t1
+    lhu k0, %lo(DCTCUR)                         # bytes per tile in (dct.tile_bytes)
     blez a3, DDone
     li s5, 0                                    # buffer half of this chunk
     jal DChunkLen                               # v0 = tiles, t5 = bytes of the chunk at a1
@@ -70,9 +73,11 @@ DLoop:
     move s0, s6
     li s4, %lo(BUF_IN)
     xori t1, s5, 1
-    sll t2, t1, 7
-    sll t1, t1, 6
-    addu t1, t1, t2                             # other half * 192
+    sll t2, t1, 8
+    sll t3, t1, 6
+    sll t1, t1, 5
+    addu t1, t1, t2
+    addu t1, t1, t3                             # other half * 352
     addu s4, s4, t1
     jal DMAInAsync                              # waits for "not full": this chunk's input is in
     addiu t0, t5, -1
@@ -89,24 +94,18 @@ DLoop:
     move t6, zero
     move k1, zero
 3:
-    sll t1, s5, 7
+    sll t1, s5, 8
     sll t2, s5, 6
-    addu t1, t1, t2                             # this half * 192
+    addu t1, t1, t2
+    sll t2, s5, 5
+    addu t1, t1, t2                             # this half * 352
     addiu s1, t1, %lo(BUF_IN)
     sll t1, s5, 9
     addiu s2, t1, %lo(BUF_OUT)
     move fp, v0
 DTile:
-    bnez a0, 4f
+    jal DctTile
     nop
-    jal DctTileM
-    nop
-    j 5f
-    nop
-4:
-    jal DctTileS
-    nop
-5:
     addu s1, s1, k0
     addiu fp, fp, -1
     bnez fp, DTile
@@ -161,16 +160,17 @@ DctBlitCmd:
     addiu t5, t5, -64
     sll t5, t5, 20
     ori t5, t5, 0x703F                          # the output DMA's word: skip (pitch - 64) << 20 | DMA_SIZE(64, 8)
-    srl t3, a0, 17                              # bench switches (a0 bits 17-19): skip DCT / YUV / output DMA
+    srl t3, a0, 20                              # bench switches (a0 bits 20-22): skip DCT / YUV / output DMA
     andi t3, t3, 7
     sw t3, %lo(BFLAGS)
-    lui t1, 1
-    and a0, a0, t1                              # a0 != 0: profile S
-    li k0, 96
-    beqz a0, 1f
-    nop
-    li k0, 64
-1:
+    srl t1, a0, 16
+    andi t1, t1, 3
+    sll t1, t1, 4
+    addiu t1, t1, %lo(DCTP)
+    lqv $v15, 0,t1
+    li t1, %lo(DCTCUR)
+    sqv $v15, 0,t1
+    lhu k0, %lo(DCTCUR)                         # bytes per tile in (dct.tile_bytes)
     vnor $v15, vzero, vzero                     # OUT all 0xFF: the alpha bytes stay, sfv writes R, G, B
     li t1, 1024
 2:
@@ -196,7 +196,7 @@ FNext:
     beqz t1, 1f                                 # last tile: just wait for its input
     xori t1, fp, 1
     addu t3, a1, k0                             # the next tile's input, DMA issued inline (DMAExec: ~20
-    sll t1, t1, 7                               # instructions a call, ~0.4 ms a field)
+    sll t1, t1, 8                               # instructions a call, ~0.4 ms a field)
     addiu t1, t1, %lo(BUF_IN)
     addiu t0, k0, -1
 7:
@@ -216,17 +216,10 @@ FNext:
     lw t3, %lo(BFLAGS)
     andi t3, t3, 1
     bnez t3, 4f
-    sll t1, fp, 7
+    sll t1, fp, 8
     addiu s1, t1, %lo(BUF_IN)
-    bnez a0, 3f
+    jal DctTile
     li s2, %lo(BUF_DEC)
-    jal DctTileM
-    nop
-    j 4f
-    nop
-3:
-    jal DctTileS
-    nop
 4:
     li t1, %lo(YUVK)
     lqv $v05, 0x00,t1                           # the decoder clobbers the YUV factors

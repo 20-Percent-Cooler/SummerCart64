@@ -20,8 +20,12 @@ Chroma rows come out in lane order PERM (x = 0 4 1 5 2 6 3 7), so BlitYuvCmd's .
 value twice for pixels 0-7 / 8-15. Decoded tile (256 bytes): Y 8 rows x 16, then 8 rows of U (8, PERM order) and
 V (8, PERM order).
 
-Vector registers: v01-v08 G rows, v09-v15 coefficients, v16-v23 row-pass basis (natural for luma, PERM for chroma:
-loaded by the tile routine), v24 constants, v25 scales, v26-v29 output rows, v30 / v31 column basis rows."""
+Vector registers: v01-v08 G rows, v09-v15 coefficients (then v26-v31: up to 13 registers, profile L), v16-v23
+row-pass basis (natural for luma, PERM for chroma: loaded by the tile routine), v24 constants, v25 scales, v26-v29
+output rows, v30 / v31 column basis rows (the column pass: the coefficients are dead by then).
+
+One tile routine for all profiles (DctTile): the block routines and code offsets come from the profile's row of
+DCTP (copied to DCTCUR by the command); profiles with the same luma / chroma (B, N) share the block routine."""
 import numpy as np
 
 import dct
@@ -36,7 +40,7 @@ def block(name, B, N, luma):
     Clobbers t0-t2, t7, t8, s7."""
     by, ni, sb, sn = dct.layout(B, N)
     nbr, nng = sb // 8, sn // 8                          # byte registers, nibble groups
-    regs = iter(range(9, 16))
+    regs = iter(list(range(9, 16)) + list(range(26, 32)))   # v26-v31: free until the column pass
     RB = [f"$v{next(regs):02d}" for _ in range(nbr)]
     NH = [f"$v{next(regs):02d}" for _ in range(nng)]
     NL = [f"$v{next(regs):02d}" for _ in range(nng)]
@@ -122,20 +126,36 @@ def block(name, B, N, luma):
     return out
 
 
-def tile(prof):
-    """Tile routine for a profile: s1 = tile, s2 = decoded tile (256 bytes)."""
-    lB, lN, cB, cN = dct.PROFILES[prof]
-    lb, cb = dct.block_bytes(lB, lN), dct.block_bytes(cB, cN)
-    out = [f"    # profile {prof}: {dct.tile_bytes(prof)} bytes a tile", f"    .func DctTile{prof}", f"DctTile{prof}:",
-           "    move t9, ra"]
-    for j, (code, luma, dst) in enumerate(((0, True, 0), (lb, True, 8), (2 * lb, False, 128), (2 * lb + cb, False, 136))):
+def blk_name(B, N, luma):
+    return f"DctBlk{B}_{N}{'L' if luma else 'C'}"
+
+
+def tile():
+    """The tile routine: s1 = tile, s2 = decoded tile (256 bytes). DCTCUR (halves): tile bytes, luma block, chroma
+    block, then the code offsets of Y1, U, V."""
+    out = ["    .func DctTile", "DctTile:", "    move t9, ra"]
+    for j, (luma, dst) in enumerate(((True, 0), (True, 8), (False, 128), (False, 136))):
         if j in (0, 2):
             out.append(f"    li t1, %lo(DCTH) + {0 if luma else 128}")
             out += [f"    lqv $v{16 + k}, {16 * k},t1" for k in range(8)]
-        out += [f"    addiu t4, s2, {dst}", f"    jal DctBlk{prof}{'L' if luma else 'C'}", f"    addiu s3, s1, {code}"]
+        out.append(f"    lhu t1, %lo(DCTCUR) + {2 if luma else 4}")
+        out.append(f"    addiu t4, s2, {dst}")
+        if j == 0:
+            out += ["    jalr t1", "    move s3, s1"]
+        else:
+            out += [f"    lhu t0, %lo(DCTCUR) + {4 + 2 * j}", "    jalr t1", "    addu s3, s1, t0"]
     out += ["    jr t9", "    nop", "    .endfunc", ""]
-    out += block(f"DctBlk{prof}L", lB, lN, True)
-    out += block(f"DctBlk{prof}C", cB, cN, False)
+    return out
+
+
+def blocks():
+    out, seen = [], set()
+    for prof in dct.PROFILES:
+        lB, lN, cB, cN = dct.PROFILES[prof]
+        for B, N, luma in ((lB, lN, True), (cB, cN, False)):
+            if (B, N, luma) in seen: continue
+            seen.add((B, N, luma))
+            out += block(blk_name(B, N, luma), B, N, luma)
     return out
 
 
@@ -175,9 +195,14 @@ def main():
     lines.append("DCTHT:  # column pass: row y = H[0..7][y]")
     for y in range(8):
         lines.append("    .half " + ", ".join(str(int(H[u][y])) for u in range(8)))
+    lines.append("DCTP:   # per profile (dct.PROFILES order = the command's profile number): tile bytes, luma block,")
+    lines.append("        # chroma block, code offsets of Y1 / U / V")
+    for p, (lB, lN, cB, cN) in dct.PROFILES.items():
+        lb, cb = dct.block_bytes(lB, lN), dct.block_bytes(cB, cN)
+        lines.append(f"    .half {dct.tile_bytes(p)}, ({blk_name(lB, lN, True)} - _start), ({blk_name(cB, cN, False)} - _start), "
+                     f"{lb}, {2 * lb}, {2 * lb + cb}, 0, 0   # {p}")
     lines += ["", "    .text", ""]
-    for p in dct.PROFILES:
-        lines += tile(p)
+    lines += tile() + blocks()
     print("\n".join(lines))
 
 

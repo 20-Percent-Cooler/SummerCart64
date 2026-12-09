@@ -17,6 +17,9 @@
                                                 #      chroma rows of 8 interleaved (U, V) signed pairs (U-128, V-128):
                                                 #      4 rows (4:2:0) or 8 (4:2:2). a0 bit 21 (4:2:2 only): planar
                                                 #      chroma rows (U 8, V 8, each in gen_dct.py PERM order: rsp_dct.S)
+        RSPQ_DefineCommand CopyCmd, 16          # 0x5: tile copies inside a 32-bit framebuffer (pans): a0 low 16 bits
+                                                #      = pitch, a1 = u32 (src, dst) RDRAM pairs (8-byte aligned: even
+                                                #      x), a3 = tiles
     RSPQ_EndOverlayHeader
 
     RSPQ_EmptySavedState
@@ -274,6 +277,46 @@ BTileDone:
     subu a3, a3, v0
 
 BDone:
+    jal DMAWaitIdle
+    nop
+    jr v1
+    nop
+    .endfunc
+
+    # CopyCmd: each 16x8 RGBA8888 tile in by one strided DMA, out by another. The DMA engine runs the transfers in
+    # order, so one DMEM buffer does (tile i's read is queued after tile i - 1's write). The caller orders the
+    # copies so none reads pixels an earlier one wrote (sc64stream: by the motion direction).
+    .func CopyCmd
+CopyCmd:
+    move v1, ra
+    andi t9, a0, 0xFFFF
+    li s5, 0                                    # IDXBUF offset: 32 pairs a refill
+KNext:
+    blez a3, KDone
+    andi t1, s5, 255
+    bnez t1, 1f
+    nop
+    move s0, a1
+    li s4, %lo(IDXBUF)
+    jal DMAIn                                   # the next 32 pairs (queued behind the last copy: fine)
+    li t0, 255
+    addiu a1, a1, 256
+1:
+    andi t3, s5, 255
+    lw s0, %lo(IDXBUF)(t3)                      # source
+    li s4, %lo(BUF_OUT)
+    move t1, t9
+    jal DMAInAsync
+    li t0, 0x703F                               # DMA_SIZE(64, 8)
+    lw s0, %lo(IDXBUF + 4)(t3)                  # destination
+    li s4, %lo(BUF_OUT)
+    move t1, t9
+    jal DMAOutAsync
+    li t0, 0x703F
+    addiu s5, s5, 8
+    j KNext
+    addiu a3, a3, -1
+KDone:
     jal DMAWaitIdle
     nop
     jr v1

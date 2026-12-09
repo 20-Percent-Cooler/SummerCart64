@@ -66,19 +66,22 @@ def main():
     ap.add_argument("--yuv422", action="store_true",
                     help="as --yuv but 4:2:2: colour at full vertical resolution, 2/3 of --rgb24 (for clean sources "
                          "with sharp coloured edges)")
-    ap.add_argument("--dct", choices=["M", "S"],
-                    help="as --yuv422, but each tile as fixed-length DCT blocks (dct.py): M = 96 bytes per tile (2.7x "
-                         "smaller, ~49 dB luma vs raw 4:2:2 on game video), S = 64 bytes (4x, ~42 dB); lossy. The RSP "
-                         "decodes it (rsp_dct.S)")
+    ap.add_argument("--dct", choices=["L", "M", "S"],
+                    help="as --yuv422, but each tile as fixed-length DCT blocks (dct.py): L = 160 bytes per tile (every "
+                         "luma coefficient, ~52 dB luma on Switch game video), M = 96 bytes (~42 dB), S = 64 (~37 dB); "
+                         "lossy. The RSP decodes it (rsp_dct.S). 480i: a field over the profile's budget goes as the next "
+                         "cheaper one (L -> M -> S)")
     ap.add_argument("--interlaced", action="store_true",
                     help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
                          "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
     ap.add_argument("--e2e", action="store_true",
                     help="latency test: paint a small white/black box top-left into the frame after each N64 event (the N64 "
                          "logs event -> screen times as E2E); off by default")
-    ap.add_argument("--tol", type=int, default=0,
-                    help="tiles: a tile counts as unchanged if no channel moved more than this many 5-bit steps "
-                         "(0 = exact; 1 halves the tiles of a lossy recording: its encoder noise touches every tile)")
+    ap.add_argument("--tol", type=int, default=None,
+                    help="tiles: a tile counts as unchanged if no channel moved more than this many steps: 8-bit "
+                         "steps for --rgb32 / --rgb24 / --yuv* / --dct, 5-bit steps for 16-bit tiles. Default 4 for "
+                         "the 8-bit formats (a lossy recording's encoder noise touches every tile; 4 is well under "
+                         "the DCT's own error), 0 (exact) for 16-bit")
     ap.add_argument("--crop", default="auto",
                     help="auto (ffmpeg cropdetect: cut black borders, e.g. a capture with the game in one corner), "
                          "none, or W:H:X:Y")
@@ -87,27 +90,38 @@ def main():
                          "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
     ap.add_argument("--lock", type=float, default=None, metavar="MS",
                     help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
-                         "(default 2 for progressive tiles, 5 for 480i; -1 = off)")
+                         "(default 2 for progressive tiles, 5 for 480i, 8 for 480i --dct L; -1 = off)")
     ap.add_argument("--max-tiles", type=int, default=None, metavar="N",
                     help="tiles: at most N tiles a field / frame, the most changed first (a tile held back gains "
                          "priority each time); the rest follow in the next ones. Default 1000 for 480i --dct (the "
                          "N64 draws ~1000 in a field), else no limit; 0 = no limit")
+    ap.add_argument("--max-tiles-s", type=int, default=1200, metavar="N",
+                    help="480i --dct M: a field over --max-tiles goes as profile S instead (softer, decodes faster), "
+                         "up to N tiles (default 1200: all of them, no blocks left behind on a flash / cut); 0 = off")
+    ap.add_argument("--fast-tol", type=int, default=16, metavar="N",
+                    help="480i --dct L/M, a field over budget: leave out tiles that changed by <= 8, 12 ... N steps "
+                         "before dropping to a cheaper profile (default 16; 0 = off: straight to the cheaper profile)")
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
     ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
     a = ap.parse_args()
     if a.interlaced: a.wide = a.tiles = True
-    if a.max_tiles is None: a.max_tiles = 1000 if (a.interlaced and a.dct) else 0
+    # 480i budgets: what the N64 decodes + draws in a field (fused, per 1200 tiles: L 19.6 ms, M 17.9, S 16.6)
+    BUDGET = {"L": 880, "M": 1000, "S": 1200}
+    if a.max_tiles is None: a.max_tiles = BUDGET[a.dct] if (a.interlaced and a.dct) else 0
     if a.dct: a.yuv422 = True
     if a.yuv422: a.yuv = True
     if a.yuv and a.rgb24: ap.error("--yuv and --rgb24 are different wire formats: pick one")
     if a.rgb24 or a.yuv: a.rgb32 = True
     if a.rgb32: a.tiles = True
+    if a.tol is None: a.tol = 4 if a.rgb32 else 0
     if a.fps is None: a.fps = 59.94 if a.interlaced else 59.826
     # 480i: 5 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
     # every other vblank), not one. 3 ms missed 5-15 % of the fields (the Mac's encode time varies), 5 ms ~none
-    if a.lock is None and a.tiles: a.lock = 5.0 if a.interlaced else 2.0
+    # --dct L: 8 ms (its DMA cart -> RDRAM takes 5-7.6 ms a field, M's 3-4: at 5 ms 7-17 fields in 5 s missed their
+    # zone, at 8 ms 0-3; 10 ms was worse again)
+    if a.lock is None and a.tiles: a.lock = (8.0 if a.dct == "L" else 5.0) if a.interlaced else 2.0
     if a.lock is not None and (a.lock < 0 or not a.tiles): a.lock = None
     w, h = (640, 240) if a.wide else (320, 240)
     sh = 480 if a.interlaced else h      # source lines from ffmpeg
@@ -134,7 +148,7 @@ def main():
     ci8 = not (a.rgb16 or a.tiles)
     if ci8:   # a 256-colour palette per frame, dithered
         vf += ",split[a][b];[a]palettegen=max_colors=256:stats_mode=single:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3"
-    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0)
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0)
     src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
           (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
     # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
@@ -242,6 +256,7 @@ def main():
     held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
     stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
     tiles_sent = 0
+    prof_s = [0]; prof_m = [0]; fast_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
     last_ack = [0x80000000]
 
     # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
@@ -279,7 +294,7 @@ def main():
             lk["seq"] = sseq
         return ack
 
-    def yuv_tiles(Tc):
+    def yuv_tiles(Tc, prof=None):
         """Tc: n x 8 x 16 RGBA8888 -> per tile Y (8 x 16 bytes), then chroma rows of 8 (U-128, V-128) int8 pairs:
         4 rows averaged over 2 x 2 pixels (4:2:0) or 8 rows over 2 x 1 (4:2:2). Full-range BT.601 (JPEG)."""
         R = ((Tc >> 24) & 255).astype(np.float32); G = ((Tc >> 16) & 255).astype(np.float32); B = ((Tc >> 8) & 255).astype(np.float32)
@@ -289,7 +304,7 @@ def main():
         if nt == 0: return b""
         if a.dct:
             U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
-            return dct.encode(np.clip(np.rint(Y), 0, 255), np.clip(np.rint(U), -128, 127), np.clip(np.rint(V), -128, 127), a.dct)
+            return dct.encode(np.clip(np.rint(Y), 0, 255), np.clip(np.rint(U), -128, 127), np.clip(np.rint(V), -128, 127), prof or a.dct)
         if a.yuv422: U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
         else: U = U.reshape(nt, 4, 2, 8, 2).mean((2, 4)); V = V.reshape(nt, 4, 2, 8, 2).mean((2, 4))
         C = np.clip(np.rint(np.stack([U, V], -1)), -128, 127).astype(np.int8).reshape(nt, -1).view(np.uint8)
@@ -320,8 +335,14 @@ def main():
             return None        # the N64 is behind: skip this picture (the next delta covers it), stay real-time
         key = mirror[field] is None or bool(ack & 0x80000000) or (ack & 0x7FFFFFFF) > seq
         if key and not a.interlaced: mirror[1] = None
+        # 480i: the N64's key request (ACK bit 31) doesn't say which field. Read on one field's turn only, it got that
+        # field a key while the other field's deltas kept being refused: one field black for 20-40 s at start-up.
+        # A request makes the other field's next picture a key too.
+        elif a.interlaced and (ack & 0x80000000) and mirror[field] is not None: mirror[field ^ 1] = None
         T = v.reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)            # rows x cols x 8 x 16
         lim = a.max_tiles if a.interlaced else 0      # the budget: 480i (split fields: a partial key is fine)
+        prof = a.dct
+        tmag = None
         if key:
             ch = np.ones((rows, cols), bool)
             # --max-tiles: a keyframe goes out over the next fields too (all its tiles pending, top rows first):
@@ -336,9 +357,31 @@ def main():
                     x = (T >> bit) & mk; y = (M >> bit) & mk
                     d = np.maximum(d, np.where(x > y, x - y, y - x))
                 ch = (d > a.tol).any(axis=(2, 3))
+                tmag = d.max(axis=(2, 3))   # per tile: the largest channel step
             else:
                 ch = (T != M).any(axis=(2, 3))
             if lim: ch |= stale[field]
+        if lim and ch.sum() > lim and a.dct in ("L", "M") and tmag is not None and a.fast_tol > a.tol:
+            # over the budget in motion: first leave out the tiles that changed least (a small step is invisible
+            # while things move; they follow once the picture calms down), then a cheaper profile. The profile
+            # barely changes the N64's cost a tile (fused: L 16.3 us, M 14.9, S 13.8), the tile count does.
+            ts = [t for t in (8, 12, 16) if a.tol < t <= a.fast_tol]
+            steps = [(a.dct, t) for t in ts[:2]] + ([("M", t) for t in ts[:2]] if a.dct == "L" else []) + [("S", t) for t in ts[1:]]
+            for pf, t in steps:
+                c2 = (ch & (tmag > t)) | stale[field]
+                bud = max(lim, a.max_tiles_s) if pf == "S" else BUDGET[pf]
+                if c2.sum() <= bud:
+                    held[field][ch & ~c2] += 1
+                    ch = c2; lim = bud; fast_n[0] += 1
+                    if pf != prof:
+                        prof = pf; (prof_m if pf == "M" else prof_s)[0] += 1
+                    break
+        if lim and ch.sum() > lim and a.dct in ("L", "M") and a.max_tiles_s:
+            # over the budget: the whole field as the next cheaper profile that takes all of it (L -> M -> S)
+            if a.dct == "L" and ch.sum() <= BUDGET["M"]:
+                prof = "M"; lim = BUDGET["M"]; prof_m[0] += 1
+            else:
+                prof = "S"; lim = max(lim, a.max_tiles_s); prof_s[0] += 1
         if lim and ch.sum() > lim:
             # over the N64's budget: a key's pending tiles first (top rows first), then the most changed tiles
             # (largest channel step in the tile); a tile held back gains priority each time so none waits for long
@@ -365,10 +408,10 @@ def main():
         elif not key:   # the N64's picture: only the tiles sent change (with --tol, unsent tiles keep their old pixels)
             mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)[ch] = T[ch]
         tiles_sent += n
-        if a.yuv: body = yuv_tiles(T[ch])
+        if a.yuv: body = yuv_tiles(T[ch], prof)
         elif a.rgb24: body = np.ascontiguousarray(T[ch].astype(">u4").view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
         else: body = T[ch].astype(">u4" if a.rgb32 else ">u2").tobytes()
-        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | (tag << 8)) + ib + body
+        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (tag << 8)) + ib + body
 
     if a.tiles:
         c.cmd("C", 1, 1)                                        # ROM_WRITE_ENABLE: the N64 writes its ACK
@@ -407,6 +450,7 @@ def main():
             done[0] = True; fcond.notify()
     threading.Thread(target=video_reader, daemon=True).start()
     prof = {"wait": 0.0, "tiles": 0.0, "usb": 0.0}
+    pmax = {"tiles": 0.0, "usb": 0.0, "late": 0.0, "n_late": 0}   # worst per frame; late = written after due + 4 ms
     fi = -1
     next_par = 0
     while True:
@@ -430,9 +474,6 @@ def main():
         # order makes it hold a field: a jump). After a drop or skip, the next picture of the wrong parity goes too.
         if a.interlaced and (fi & 1) != next_par:
             dropped[0] += 1; continue
-        if now < due:   # macOS oversleeps by up to ~1 ms: sleep to 1 ms before, spin the rest
-            if due - now > 0.0012: time.sleep(due - now - 0.001)
-            while time.perf_counter() < due: pass
         tq = time.perf_counter(); prof["wait"] += tq - tp; tp = tq
         seq += 1
         try:
@@ -446,7 +487,14 @@ def main():
                     fr = tiles_frame(v, seq, 0, tag)
                 else:
                     fr = item
-            tq = time.perf_counter(); prof["tiles"] += tq - tp; tp = tq
+            tq = time.perf_counter(); prof["tiles"] += tq - tp; pmax["tiles"] = max(pmax["tiles"], tq - tp); tp = tq
+            # encoded first, then the wait: the idle time before the send absorbs encode spikes (Python pauses up to
+            # ~12 ms with L); only the USB write is between the send time and the N64's zone
+            now = time.perf_counter()
+            if fr is not None and now < due:   # macOS oversleeps by up to ~1 ms: sleep to 1 ms before, spin the rest
+                if due - now > 0.0012: time.sleep(due - now - 0.001)
+                while time.perf_counter() < due: pass
+            tq = time.perf_counter(); prof["wait"] += tq - tp; tp = tq
             aud = take_audio()
             if fr is None:
                 seq -= 1; skipped += 1
@@ -459,7 +507,8 @@ def main():
                 c.write_many(pw + aud + [(SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
                                          (HDR, b"STRM" + struct.pack(">IIII", seq, mode, hdr_ahead, awr))])
                 next_par ^= 1
-            tq = time.perf_counter(); prof["usb"] += tq - tp; tp = tq
+            tq = time.perf_counter(); prof["usb"] += tq - tp; pmax["usb"] = max(pmax["usb"], tq - tp); tp = tq
+            pmax["late"] = max(pmax["late"], tq - due); pmax["n_late"] += (tq - due) > 0.004
         except Exception as e:        # (IOError, FtdiError) the console was reset or power-cycled: resync and carry on
             print(f"Mac: {e}; reopening the SC64", flush=True)
             try: c.s.close()
@@ -476,7 +525,7 @@ def main():
                 raise SystemExit(1)     # run.sh starts a fresh process
         n += 1
         if time.time() - t0 >= 5:
-            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" if a.tiles else ""
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
             print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
                   " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
             if lk["sl"]:
@@ -498,8 +547,11 @@ def main():
                 joy_lat.clear(); joy_n64.clear()
             for k in list(ping_sent):
                 if time.perf_counter() - ping_sent[k] > 2: del ping_sent[k]
+            print(f"Mac: worst frame ms tiles {1000 * pmax['tiles']:.1f} usb {1000 * pmax['usb']:.1f}, written after due max "
+                  f"{1000 * pmax['late']:.1f}, > 4 ms {pmax['n_late']}", flush=True)
+            for k in pmax: pmax[k] = 0
             for k in prof: prof[k] = 0.0
-            tiles_sent = 0; skipped = 0; dropped[0] = 0
+            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0
             n, t0 = 0, time.time()
 
 

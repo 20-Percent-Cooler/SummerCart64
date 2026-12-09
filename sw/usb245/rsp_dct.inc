@@ -29,12 +29,16 @@ DCTHT:  # column pass: row y = H[0..7][y]
     .half 23170, -18205, -12540, 32138, -23170, -6393, 30274, -27246
     .half 23170, -27246, 12540, 6393, -23170, 32138, -30274, 18205
     .half 23170, -32138, 30274, -27246, 23170, -18205, 12540, -6393
+DCTP:   # per profile (dct.PROFILES order = the command's profile number): tile bytes, luma block,
+        # chroma block, code offsets of Y1 / U / V
+    .half 96, (DctBlk4_8L - _start), (DctBlk2_5C - _start), 32, 64, 80, 0, 0   # M
+    .half 64, (DctBlk2_5L - _start), (DctBlk2_5C - _start), 16, 32, 48, 0, 0   # S
+    .half 176, (DctBlk8_14L - _start), (DctBlk4_6C - _start), 64, 128, 152, 0, 0   # L
 
     .text
 
-    # profile M: 96 bytes a tile
-    .func DctTileM
-DctTileM:
+    .func DctTile
+DctTile:
     move t9, ra
     li t1, %lo(DCTH) + 0
     lqv $v16, 0,t1
@@ -45,12 +49,15 @@ DctTileM:
     lqv $v21, 80,t1
     lqv $v22, 96,t1
     lqv $v23, 112,t1
+    lhu t1, %lo(DCTCUR) + 2
     addiu t4, s2, 0
-    jal DctBlkML
-    addiu s3, s1, 0
+    jalr t1
+    move s3, s1
+    lhu t1, %lo(DCTCUR) + 2
     addiu t4, s2, 8
-    jal DctBlkML
-    addiu s3, s1, 32
+    lhu t0, %lo(DCTCUR) + 6
+    jalr t1
+    addu s3, s1, t0
     li t1, %lo(DCTH) + 128
     lqv $v16, 0,t1
     lqv $v17, 16,t1
@@ -60,18 +67,22 @@ DctTileM:
     lqv $v21, 80,t1
     lqv $v22, 96,t1
     lqv $v23, 112,t1
+    lhu t1, %lo(DCTCUR) + 4
     addiu t4, s2, 128
-    jal DctBlkMC
-    addiu s3, s1, 64
+    lhu t0, %lo(DCTCUR) + 8
+    jalr t1
+    addu s3, s1, t0
+    lhu t1, %lo(DCTCUR) + 4
     addiu t4, s2, 136
-    jal DctBlkMC
-    addiu s3, s1, 80
+    lhu t0, %lo(DCTCUR) + 10
+    jalr t1
+    addu s3, s1, t0
     jr t9
     nop
     .endfunc
 
-    .func DctBlkML
-DctBlkML:                                  # luma B=4 N=8
+    .func DctBlk4_8L
+DctBlk4_8L:                                  # luma B=4 N=8
     lbu t0, 15(s3)
     lpv $v11, 16,s3
     lpv $v12, 24,s3
@@ -190,8 +201,8 @@ DctBlkML:                                  # luma B=4 N=8
     nop
     .endfunc
 
-    .func DctBlkMC
-DctBlkMC:                                  # chroma B=2 N=5
+    .func DctBlk2_5C
+DctBlk2_5C:                                  # chroma B=2 N=5
     lbu t0, 7(s3)
     lpv $v10, 8,s3
     lpv $v09, 0,s3
@@ -271,46 +282,8 @@ DctBlkMC:                                  # chroma B=2 N=5
     nop
     .endfunc
 
-    # profile S: 64 bytes a tile
-    .func DctTileS
-DctTileS:
-    move t9, ra
-    li t1, %lo(DCTH) + 0
-    lqv $v16, 0,t1
-    lqv $v17, 16,t1
-    lqv $v18, 32,t1
-    lqv $v19, 48,t1
-    lqv $v20, 64,t1
-    lqv $v21, 80,t1
-    lqv $v22, 96,t1
-    lqv $v23, 112,t1
-    addiu t4, s2, 0
-    jal DctBlkSL
-    addiu s3, s1, 0
-    addiu t4, s2, 8
-    jal DctBlkSL
-    addiu s3, s1, 16
-    li t1, %lo(DCTH) + 128
-    lqv $v16, 0,t1
-    lqv $v17, 16,t1
-    lqv $v18, 32,t1
-    lqv $v19, 48,t1
-    lqv $v20, 64,t1
-    lqv $v21, 80,t1
-    lqv $v22, 96,t1
-    lqv $v23, 112,t1
-    addiu t4, s2, 128
-    jal DctBlkSC
-    addiu s3, s1, 32
-    addiu t4, s2, 136
-    jal DctBlkSC
-    addiu s3, s1, 48
-    jr t9
-    nop
-    .endfunc
-
-    .func DctBlkSL
-DctBlkSL:                                  # luma B=2 N=5
+    .func DctBlk2_5L
+DctBlk2_5L:                                  # luma B=2 N=5
     lbu t0, 7(s3)
     lpv $v10, 8,s3
     lpv $v09, 0,s3
@@ -394,58 +367,226 @@ DctBlkSL:                                  # luma B=2 N=5
     nop
     .endfunc
 
-    .func DctBlkSC
-DctBlkSC:                                  # chroma B=1 N=4
-    lbu t0, 7(s3)
-    lpv $v10, 8,s3
+    .func DctBlk8_14L
+DctBlk8_14L:                                  # luma B=8 N=14
+    lbu t0, 47(s3)
+    lpv $v15, 48,s3
+    lpv $v26, 56,s3
     lpv $v09, 0,s3
+    vand $v27, $v15, $v24.e3
+    lpv $v10, 8,s3
+    vand $v28, $v26, $v24.e3
+    lpv $v11, 16,s3
+    vmulf $v29, $v09, $v24.e5
+    lpv $v12, 24,s3
+    vand $v15, $v15, $v24.e2
+    lpv $v13, 32,s3
+    vand $v26, $v26, $v24.e2
+    lpv $v14, 40,s3
+    vxor $v27, $v27, $v24.e4
     li t1, 128
-    vand $v11, $v10, $v24.e3
+    vxor $v28, $v28, $v24.e4
     sllv t1, t1, t0
-    vmulf $v12, $v09, $v24.e5
     srl t2, t1, 4
-    vand $v10, $v10, $v24.e2
     mtc2 t1, $v25.e0
-    vxor $v11, $v11, $v24.e4
     mtc2 t2, $v25.e1
     li t7, %lo(DCTHT)
     li t8, 2
     vmulf $v09, $v09, $v25.e0
     addiu s7, t4, 112
-    vadd $v12, $v12, $v24.e6
+    vmulf $v10, $v10, $v25.e0
     lqv $v30, 0,t7
-    vsub $v11, $v11, $v24.e4
-    lqv $v31, 16,t7
-    vmulf $v10, $v10, $v25.e1
     vmulf $v11, $v11, $v25.e0
-    vmulf $v01, $v16, $v12.e0
+    lqv $v31, 16,t7
+    vmulf $v12, $v12, $v25.e0
+    vmulf $v13, $v13, $v25.e0
+    vmulf $v14, $v14, $v25.e0
+    vadd $v29, $v29, $v24.e6
+    vsub $v27, $v27, $v24.e4
+    vsub $v28, $v28, $v24.e4
+    vmulf $v15, $v15, $v25.e1
+    vmulf $v26, $v26, $v25.e1
+    vmulf $v27, $v27, $v25.e0
+    vmulf $v28, $v28, $v25.e0
+    vmulf $v01, $v16, $v29.e0
     vmacf $v01, $v17, $v09.e1
-    vmacf $v01, $v18, $v10.e0
-    vmacf $v01, $v19, $v11.e1
-    vmacf $v01, $v20, $v11.e3
+    vmacf $v01, $v18, $v09.e3
+    vmacf $v01, $v19, $v09.e6
+    vmacf $v01, $v20, $v10.e2
+    vmacf $v01, $v21, $v10.e7
+    vmacf $v01, $v22, $v11.e5
+    vmacf $v01, $v23, $v12.e4
     vmulf $v02, $v16, $v09.e2
-    vmacf $v02, $v18, $v10.e2
-    vmacf $v02, $v19, $v10.e4
-    vmacf $v02, $v17, $v11.e0
-    vmulf $v03, $v16, $v10.e1
-    vmacf $v03, $v17, $v11.e2
-    vmacf $v03, $v18, $v11.e4
-    vmulf $v04, $v16, $v10.e3
+    vmacf $v02, $v17, $v09.e4
+    vmacf $v02, $v18, $v09.e7
+    vmacf $v02, $v19, $v10.e3
+    vmacf $v02, $v20, $v11.e0
+    vmacf $v02, $v21, $v11.e6
+    vmacf $v02, $v22, $v12.e5
+    vmacf $v02, $v23, $v13.e4
+    vmulf $v03, $v16, $v09.e5
+    vmacf $v03, $v17, $v10.e0
+    vmacf $v03, $v18, $v10.e4
+    vmacf $v03, $v19, $v11.e1
+    vmacf $v03, $v20, $v11.e7
+    vmacf $v03, $v21, $v12.e6
+    vmacf $v03, $v22, $v13.e5
+    vmacf $v03, $v23, $v15.e0
+    vmulf $v04, $v16, $v10.e1
     vmacf $v04, $v17, $v10.e5
-    vmulf $v05, $v16, $v11.e5
+    vmacf $v04, $v18, $v11.e2
+    vmacf $v04, $v19, $v12.e0
+    vmacf $v04, $v20, $v12.e7
+    vmacf $v04, $v21, $v13.e6
+    vmacf $v04, $v23, $v15.e3
+    vmacf $v04, $v22, $v27.e0
+    vmulf $v05, $v16, $v10.e6
+    vmacf $v05, $v17, $v11.e3
+    vmacf $v05, $v18, $v12.e1
+    vmacf $v05, $v19, $v13.e0
+    vmacf $v05, $v20, $v13.e7
+    vmacf $v05, $v21, $v15.e1
+    vmacf $v05, $v22, $v27.e3
+    vmacf $v05, $v23, $v27.e5
+    vmulf $v06, $v16, $v11.e4
+    vmacf $v06, $v17, $v12.e2
+    vmacf $v06, $v18, $v13.e1
+    vmacf $v06, $v19, $v14.e0
+    vmacf $v06, $v21, $v15.e4
+    vmacf $v06, $v22, $v15.e6
+    vmacf $v06, $v20, $v27.e1
+    vmacf $v06, $v23, $v27.e7
+    vmulf $v07, $v16, $v12.e3
+    vmacf $v07, $v17, $v13.e2
+    vmacf $v07, $v18, $v14.e1
+    vmacf $v07, $v19, $v15.e2
+    vmacf $v07, $v22, $v26.e0
+    vmacf $v07, $v23, $v26.e1
+    vmacf $v07, $v20, $v27.e4
+    vmacf $v07, $v21, $v27.e6
+    vmulf $v08, $v16, $v13.e3
+    vmacf $v08, $v17, $v14.e2
+    vmacf $v08, $v19, $v15.e5
+    vmacf $v08, $v20, $v15.e7
+    vmacf $v08, $v23, $v26.e2
+    vmacf $v08, $v18, $v27.e2
+    vmacf $v08, $v21, $v28.e0
+    vmacf $v08, $v22, $v28.e1
 1:
     vmulf $v26, $v01, $v30.e0
     addiu t8, t8, -1
     vmacf $v26, $v03, $v30.e2
     vmacf $v26, $v05, $v30.e4
+    vmacf $v26, $v07, $v30.e6
     vmulf $v27, $v02, $v30.e1
     vmacf $v27, $v04, $v30.e3
+    vmacf $v27, $v06, $v30.e5
+    vmacf $v27, $v08, $v30.e7
     lqv $v30, 32,t7
     vmulf $v28, $v01, $v31.e0
     vmacf $v28, $v03, $v31.e2
     vmacf $v28, $v05, $v31.e4
+    vmacf $v28, $v07, $v31.e6
     vmulf $v29, $v02, $v31.e1
     vmacf $v29, $v04, $v31.e3
+    vmacf $v29, $v06, $v31.e5
+    vmacf $v29, $v08, $v31.e7
+    lqv $v31, 48,t7
+    vadd $v09, $v26, $v27
+    addiu t7, t7, 32
+    vsub $v10, $v26, $v27
+    vadd $v11, $v28, $v29
+    vsub $v12, $v28, $v29
+    vmudh $v09, $v09, $v24.e0
+    vmudh $v10, $v10, $v24.e0
+    vmudh $v11, $v11, $v24.e0
+    vmudh $v12, $v12, $v24.e0
+    vxor $v09, $v09, $v24.e1
+    vxor $v10, $v10, $v24.e1
+    vxor $v11, $v11, $v24.e1
+    spv $v09, 0, 0,t4
+    vxor $v12, $v12, $v24.e1
+    spv $v11, 0, 16,t4
+    spv $v10, 0, 0,s7
+    spv $v12, 0, -16,s7
+    addiu s7, s7, -32
+    bnez t8, 1b
+    addiu t4, t4, 32
+    jr ra
+    nop
+    .endfunc
+
+    .func DctBlk4_6C
+DctBlk4_6C:                                  # chroma B=4 N=6
+    lbu t0, 15(s3)
+    lpv $v11, 16,s3
+    lpv $v09, 0,s3
+    lpv $v10, 8,s3
+    vand $v12, $v11, $v24.e3
+    li t1, 128
+    vmulf $v13, $v09, $v24.e5
+    sllv t1, t1, t0
+    vand $v11, $v11, $v24.e2
+    srl t2, t1, 4
+    vxor $v12, $v12, $v24.e4
+    mtc2 t1, $v25.e0
+    mtc2 t2, $v25.e1
+    li t7, %lo(DCTHT)
+    li t8, 2
+    vmulf $v09, $v09, $v25.e0
+    addiu s7, t4, 112
+    vmulf $v10, $v10, $v25.e0
+    lqv $v30, 0,t7
+    vadd $v13, $v13, $v24.e6
+    lqv $v31, 16,t7
+    vsub $v12, $v12, $v24.e4
+    vmulf $v11, $v11, $v25.e1
+    vmulf $v12, $v12, $v25.e0
+    vmulf $v01, $v16, $v13.e0
+    vmacf $v01, $v17, $v09.e1
+    vmacf $v01, $v18, $v09.e3
+    vmacf $v01, $v19, $v09.e6
+    vmacf $v01, $v20, $v10.e2
+    vmacf $v01, $v21, $v11.e0
+    vmacf $v01, $v22, $v11.e3
+    vmulf $v02, $v16, $v09.e2
+    vmacf $v02, $v17, $v09.e4
+    vmacf $v02, $v18, $v09.e7
+    vmacf $v02, $v19, $v10.e3
+    vmacf $v02, $v20, $v12.e0
+    vmacf $v02, $v21, $v12.e3
+    vmulf $v03, $v16, $v09.e5
+    vmacf $v03, $v17, $v10.e0
+    vmacf $v03, $v18, $v10.e4
+    vmacf $v03, $v19, $v11.e1
+    vmacf $v03, $v20, $v11.e4
+    vmulf $v04, $v16, $v10.e1
+    vmacf $v04, $v17, $v10.e5
+    vmacf $v04, $v18, $v12.e1
+    vmacf $v04, $v19, $v12.e4
+    vmulf $v05, $v16, $v10.e6
+    vmacf $v05, $v17, $v11.e2
+    vmacf $v05, $v18, $v11.e5
+    vmulf $v06, $v16, $v12.e2
+    vmacf $v06, $v17, $v12.e5
+    vmulf $v07, $v16, $v11.e6
+1:
+    vmulf $v26, $v01, $v30.e0
+    addiu t8, t8, -1
+    vmacf $v26, $v03, $v30.e2
+    vmacf $v26, $v05, $v30.e4
+    vmacf $v26, $v07, $v30.e6
+    vmulf $v27, $v02, $v30.e1
+    vmacf $v27, $v04, $v30.e3
+    vmacf $v27, $v06, $v30.e5
+    lqv $v30, 32,t7
+    vmulf $v28, $v01, $v31.e0
+    vmacf $v28, $v03, $v31.e2
+    vmacf $v28, $v05, $v31.e4
+    vmacf $v28, $v07, $v31.e6
+    vmulf $v29, $v02, $v31.e1
+    vmacf $v29, $v04, $v31.e3
+    vmacf $v29, $v06, $v31.e5
     lqv $v31, 48,t7
     vadd $v09, $v26, $v27
     addiu t7, t7, 32
