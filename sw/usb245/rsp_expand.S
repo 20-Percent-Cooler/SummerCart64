@@ -33,6 +33,7 @@ YUVK:   .half 22970, 22970, 22970, 22970, 22970, 22970, 22970, 22970          # 
         .half -5638, -5638, -5638, -5638, -5638, -5638, -5638, -5638          # G from U
         .half -11700, -11700, -11700, -11700, -11700, -11700, -11700, -11700  # G from V
         .half 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF  # alpha: stores as FF
+        .half 0x6000, 0x2000, 0, 0, 0, 0, 0, 0                                # 4:2:0 vertical chroma blend: 3/4, 1/4
 
     .bss
     .align 3
@@ -416,6 +417,7 @@ BlitYuvCmd:
     lqv $v07, 0x20,t1
     lqv $v08, 0x30,t1
     lqv $v09, 0x40,t1
+    lqv $v10, 0x50,t1
     andi t9, a0, 0xFFFF                         # pitch
     lui t1, 0x20
     and t7, a0, t1                              # t7 != 0: planar chroma
@@ -474,6 +476,7 @@ YTile:
     addiu t4, s1, 128                           # chroma rows
     move t8, s2                                 # R bytes (output rows)
     li s6, 4                                    # passes of 2 rows (rsp_yuvrow.inc)
+    move t2, t4                                 # 4:2:0: the chroma row above (the tile's top: its own)
     bnez t7, YRowP
     nop
     bnez a0, YRow422

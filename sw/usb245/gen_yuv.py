@@ -16,13 +16,25 @@ ROWREGS = [dict(Y=("$v01", "$v02"), C=("$v03", "$v04"), T=[f"$v{i}" for i in ran
 def loop(label, kind):
     body = ["    addiu k1, t8, 1", "    addiu s3, t8, 2", "    addiu s6, s6, -1"]
     vu = [[], [], []]   # muls, adds, clamps (both rows each, so no op waits on the one just before)
+    blend = []          # 4:2:0: the chroma rows' vertical blend, before the muls
     for r in range(2):
         R = ROWREGS[r]
         body += [f"    luv {R['Y'][0]}, {16 * r},t3", f"    luv {R['Y'][1]}, {16 * r + 8},t3"]
         if kind == "420":
-            C = ROWREGS[0]["C"]
+            # vertical chroma blend: row 2k = 3/4 C[k] + 1/4 C[k-1], row 2k+1 = 3/4 C[k] + 1/4 C[k+1] (the tile's
+            # own row at its top / bottom edge: t2 = previous chroma row or t4, v0 = next or t4). Raw rows load into
+            # the T registers, which the colour maths only write after these blends.
+            C = R["C"]
             if r == 0:
-                body += [f"    lpv {C[0]}, 0,t4", f"    lpv {C[1]}, 8,t4"]
+                T0, T1 = ROWREGS[0]["T"], ROWREGS[1]["T"]
+                body += [f"    lpv {T0[0]}, 0,t4", f"    lpv {T0[1]}, 8,t4", f"    lpv {T0[2]}, 0,t2",
+                         f"    lpv {T0[3]}, 8,t2", "    sltu v0, zero, s6", "    sll v0, v0, 4", "    addu v0, v0, t4",
+                         f"    lpv {T1[0]}, 0,v0", f"    lpv {T1[1]}, 8,v0"]
+                for i in range(2):
+                    blend += [f"    vmulf {ROWREGS[0]['C'][i]}, {T0[i]}, $v10.e0",
+                              f"    vmacf {ROWREGS[0]['C'][i]}, {T0[2 + i]}, $v10.e1",
+                              f"    vmulf {ROWREGS[1]['C'][i]}, {T0[i]}, $v10.e0",
+                              f"    vmacf {ROWREGS[1]['C'][i]}, {T1[i]}, $v10.e1"]
         else:
             C = R["C"]
             body += [f"    lpv {C[0]}, {16 * r},t4", f"    lpv {C[1]}, {16 * r + 8},t4"]
@@ -36,7 +48,8 @@ def loop(label, kind):
                   f"    vmulf {T[5]}, $v07, {u1}", f"    vmacf {T[5]}, $v08, {v1}"]
         vu[1] += [f"    vadd {T[i]}, {y}, {T[i]}" for i, y in zip(range(6), (y0, y0, y1, y1, y0, y1))]
         vu[2] += [f"    vge {T[i]}, {T[i]}, vzero" for i in range(6)]
-    body += vu[0] + vu[1] + vu[2]
+    body += blend + vu[0] + vu[1] + vu[2]
+    if kind == "420": body += ["    move t2, t4"]
     body += [f"    addiu t3, t3, 32", f"    addiu t4, t4, {16 if kind == '420' else 32}"]
     for r in range(2):
         T, o = ROWREGS[r]["T"], 64 * r

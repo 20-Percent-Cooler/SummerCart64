@@ -71,6 +71,11 @@ def main():
                          "luma coefficient, ~52 dB luma on Switch game video), M = 96 bytes (~42 dB), S = 64 (~37 dB); "
                          "lossy. The RSP decodes it (rsp_dct.S). 480i: a field over the profile's budget goes as the next "
                          "cheaper one (L -> M -> S)")
+    ap.add_argument("--dither", type=int, default=1, choices=(0, 1),
+                    help="16-bit 640-wide pictures: dither to 5 bits with the RDP's magic square and turn on the "
+                         "N64 VI's de-dither filter, which rebuilds ~8-bit gradients from it (default 1)")
+    ap.add_argument("--dither-field1", type=int, default=1, choices=(0, 1),
+                    help="480i --dither: the odd field uses the inverted square (default 1)")
     ap.add_argument("--interlaced", action="store_true",
                     help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
                          "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
@@ -165,7 +170,15 @@ def main():
     ci8 = not (a.rgb16 or a.tiles)
     if ci8:   # a 256-colour palette per frame, dithered
         vf += ",split[a][b];[a]palettegen=max_colors=256:stats_mode=single:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3"
-    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0)
+    # 16-bit 640-wide tiles: the RDP's 4x4 "magic square" added before the >>3 (8 -> 5 bits), indexed by the line in
+    # its field (480i: every other source line); the VI's de-dither filter (mode bit 2048) averages it back
+    dith = bool(a.dither and a.tiles and a.wide and not a.rgb32)
+    MAGIC = np.array([[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]], np.uint16)
+    fy = (np.arange(sh) // 2) if a.interlaced else np.arange(sh)
+    DITH = MAGIC[(fy % 4)[:, None], (np.arange(w) % 4)[None, :]][..., None]
+    if a.interlaced and a.dither_field1:   # the odd field gets the inverted square: screen-line pairs then average
+        DITH[1::2] = 7 - DITH[1::2]          # flat, instead of both fields' rows lining up as a horizontal grid
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0) | (2048 if dith else 0)
     src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
           (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
     # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
@@ -406,7 +419,7 @@ def main():
         # A request makes the other field's next picture a key too.
         elif a.interlaced and (ack & 0x80000000) and mirror[field] is not None: mirror[field ^ 1] = None
         T = v.reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)            # rows x cols x 8 x 16
-        lim = a.max_tiles if a.interlaced else 0      # the budget: 480i (split fields: a partial key is fine)
+        lim = a.max_tiles      # the budget (480i split fields, 240p the N64's master copy: a partial key is fine)
         prof = a.dct
         tmag = None
         bscale = 1.0
@@ -553,6 +566,7 @@ def main():
                     p32 = px.astype(np.uint32)
                     item = (p32[..., 0] << 24) | (p32[..., 1] << 16) | (p32[..., 2] << 8) | 0xFF
                 else:
+                    if dith: px = np.minimum(px + DITH, 255)   # the VI's de-dither filter undoes it
                     item = ((px[..., 0] >> 3) << 11) | ((px[..., 1] >> 3) << 6) | ((px[..., 2] >> 3) << 1) | 1
             elif ci8:
                 pal = np.frombuffer(raw[w * h:], np.uint8).reshape(256, 4)[:, [2, 1, 0]]

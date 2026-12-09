@@ -5,28 +5,44 @@ YRow420:
     addiu s6, s6, -1
     luv $v01, 0,t3
     luv $v02, 8,t3
-    lpv $v03, 0,t4
-    lpv $v04, 8,t4
+    lpv $v13, 0,t4
+    lpv $v14, 8,t4
+    lpv $v15, 0,t2
+    vmulf $v03, $v13, $v10.e0
+    lpv $v16, 8,t2
+    sltu v0, zero, s6
+    vmacf $v03, $v15, $v10.e1
+    sll v0, v0, 4
+    vmulf $v24, $v13, $v10.e0
+    addu v0, v0, t4
+    lpv $v26, 0,v0
+    lpv $v27, 8,v0
     luv $v22, 16,t3
-    vmulf $v13, $v05, $v03.q1
+    vmacf $v24, $v26, $v10.e1
     luv $v23, 24,t3
-    vmulf $v14, $v06, $v03.q0
+    vmulf $v04, $v14, $v10.e0
+    move t2, t4
     addiu t3, t3, 32
-    vmulf $v15, $v05, $v04.q1
+    vmacf $v04, $v16, $v10.e1
     addiu t4, t4, 16
+    vmulf $v25, $v14, $v10.e0
+    vmacf $v25, $v27, $v10.e1
+    vmulf $v13, $v05, $v03.q1
+    vmulf $v14, $v06, $v03.q0
+    vmulf $v15, $v05, $v04.q1
     vmulf $v16, $v06, $v04.q0
     vmulf $v17, $v07, $v03.q0
     vmacf $v17, $v08, $v03.q1
     vmulf $v18, $v07, $v04.q0
     vmacf $v18, $v08, $v04.q1
-    vmulf $v26, $v05, $v03.q1
-    vmulf $v27, $v06, $v03.q0
-    vmulf $v28, $v05, $v04.q1
-    vmulf $v29, $v06, $v04.q0
-    vmulf $v30, $v07, $v03.q0
-    vmacf $v30, $v08, $v03.q1
-    vmulf $v31, $v07, $v04.q0
-    vmacf $v31, $v08, $v04.q1
+    vmulf $v26, $v05, $v24.q1
+    vmulf $v27, $v06, $v24.q0
+    vmulf $v28, $v05, $v25.q1
+    vmulf $v29, $v06, $v25.q0
+    vmulf $v30, $v07, $v24.q0
+    vmacf $v30, $v08, $v24.q1
+    vmulf $v31, $v07, $v25.q0
+    vmacf $v31, $v08, $v25.q1
     vadd $v13, $v01, $v13
     vadd $v14, $v01, $v14
     vadd $v15, $v02, $v15

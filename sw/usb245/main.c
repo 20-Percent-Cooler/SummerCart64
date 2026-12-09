@@ -177,7 +177,10 @@ static void yuvSelfTest(int is422) {
     for (int t = 0; t < NT; t++) for (int y = 0; y < 8; y++) for (int x = 0; x < 16; x++) {
         const uint8_t *tp = src + t * tin;
         const int Y = tp[y * 16 + x];
-        const int8_t U = (int8_t)tp[128 + (y / crow) * 16 + (x / 2) * 2], V = (int8_t)tp[128 + (y / crow) * 16 + (x / 2) * 2 + 1];
+        /* 4:2:0: rows blend 3/4 their chroma row + 1/4 the next one up (even rows) / down (odd), clamped to the tile */
+        const int k = y / crow, kn = crow == 1 ? k : (y & 1) ? (k < 3 ? k + 1 : k) : (k > 0 ? k - 1 : k);
+        const float U = 0.75f * (int8_t)tp[128 + k * 16 + (x / 2) * 2] + 0.25f * (int8_t)tp[128 + kn * 16 + (x / 2) * 2],
+                    V = 0.75f * (int8_t)tp[128 + k * 16 + (x / 2) * 2 + 1] + 0.25f * (int8_t)tp[128 + kn * 16 + (x / 2) * 2 + 1];
         float rf = Y + 1.402f * V, gf = Y - 0.344136f * U - 0.714136f * V, bf = Y + 1.772f * U;
         const int want[3] = { rf < 0 ? 0 : rf > 255 ? 255 : (int)(rf + 0.5f), gf < 0 ? 0 : gf > 255 ? 255 : (int)(gf + 0.5f),
                               bf < 0 ? 0 : bf > 255 ? 255 : (int)(bf + 0.5f) };
@@ -756,7 +759,9 @@ static void setMode(int mode) {
     register_VI_handler(fieldVi);   /* before display_init: runs after libdragon's handler */
     display_init((mode & 8) ? RESOLUTION_640x480 : (mode & 1) ? RESOLUTION_640x240 : RESOLUTION_320x240,
                  (mode & 16) ? DEPTH_32_BPP : DEPTH_16_BPP, direct ? 1 : 3, GAMMA_NONE,
-                 (mode & 1) ? FILTERS_DISABLED : FILTERS_RESAMPLE);   /* libdragon: DISABLED only above 320 wide */
+                 (mode & 1) ? (((mode & 2048) && !(mode & 16)) ? FILTERS_DEDITHER : FILTERS_DISABLED) : FILTERS_RESAMPLE);
+                 /* libdragon: DISABLED / DEDITHER only above 320 wide; DEDITHER: the Mac dithers 16-bit pictures with
+                  * the RDP's magic square, the VI rebuilds ~8 bits from it */
     sMode = mode;
     sFbBytes = ((mode & 9) ? 640u : 320u) * ((mode & 8) ? 480u : 240u) * ((mode & 16) ? 4u : 2u) * (direct ? 1u : 3u);
     sNpb = (mode & 256) ? 4 : 3;
@@ -886,7 +891,7 @@ int main(void) {
         const uint32_t seq = io_read(HDR + 4);
         if (seq == last) goto stats;
         lastFrame = get_ticks(); idle = false;
-        const int mode = io_read(HDR + 8) & 0x7FF;
+        const int mode = io_read(HDR + 8) & 0xFFF;   /* bit 11: VI de-dither (16-bit, 640 wide) */
         {
             const uint32_t ah = io_read(HDR + 12), n = ah & 0xFF;
             sMaxPend = (n >= 1 && n <= 3) ? (int)n : 3;   /* <= 3 (the Mac's --ahead): the 4th DCT buffer is for the RSP */
