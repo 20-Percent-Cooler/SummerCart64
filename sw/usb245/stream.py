@@ -19,6 +19,7 @@ import time
 import numpy as np
 
 from sc64 import SC64
+import dct
 
 HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
 AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
@@ -65,6 +66,10 @@ def main():
     ap.add_argument("--yuv422", action="store_true",
                     help="as --yuv but 4:2:2: colour at full vertical resolution, 2/3 of --rgb24 (for clean sources "
                          "with sharp coloured edges)")
+    ap.add_argument("--dct", choices=["M", "S"],
+                    help="as --yuv422, but each tile as fixed-length DCT blocks (dct.py): M = 96 bytes per tile (2.7x "
+                         "smaller, ~49 dB luma vs raw 4:2:2 on game video), S = 64 bytes (4x, ~42 dB); lossy. The RSP "
+                         "decodes it (rsp_dct.S)")
     ap.add_argument("--interlaced", action="store_true",
                     help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
                          "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
@@ -82,18 +87,27 @@ def main():
                          "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
     ap.add_argument("--lock", type=float, default=None, metavar="MS",
                     help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
-                         "(default 2 for progressive tiles; -1 = off; 480i untested)")
+                         "(default 2 for progressive tiles, 5 for 480i; -1 = off)")
+    ap.add_argument("--max-tiles", type=int, default=None, metavar="N",
+                    help="tiles: at most N tiles a field / frame, the most changed first (a tile held back gains "
+                         "priority each time); the rest follow in the next ones. Default 1000 for 480i --dct (the "
+                         "N64 draws ~1000 in a field), else no limit; 0 = no limit")
+    ap.add_argument("--anamorphic", action="store_true",
+                    help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
+                         "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
     ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
     a = ap.parse_args()
     if a.interlaced: a.wide = a.tiles = True
+    if a.max_tiles is None: a.max_tiles = 1000 if (a.interlaced and a.dct) else 0
+    if a.dct: a.yuv422 = True
     if a.yuv422: a.yuv = True
     if a.yuv and a.rgb24: ap.error("--yuv and --rgb24 are different wire formats: pick one")
     if a.rgb24 or a.yuv: a.rgb32 = True
     if a.rgb32: a.tiles = True
     if a.fps is None: a.fps = 59.94 if a.interlaced else 59.826
-    # 480i: 3 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
-    # every other vblank), not one
-    if a.lock is None and a.tiles: a.lock = 3.0 if a.interlaced else 2.0
+    # 480i: 5 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
+    # every other vblank), not one. 3 ms missed 5-15 % of the fields (the Mac's encode time varies), 5 ms ~none
+    if a.lock is None and a.tiles: a.lock = 5.0 if a.interlaced else 2.0
     if a.lock is not None and (a.lock < 0 or not a.tiles): a.lock = None
     w, h = (640, 240) if a.wide else (320, 240)
     sh = 480 if a.interlaced else h      # source lines from ffmpeg
@@ -104,10 +118,11 @@ def main():
     if crop and crop != "none":
         cw, chh = (int(x) for x in crop.split(":")[:2])
         fill = 0.9 <= cw / chh <= 1.5     # a 4:3 console picture (captures are often squashed): fill the screen
-        print(f"Mac: crop {crop}" + (" (filling 4:3)" if fill else ""), flush=True)
+        print(f"Mac: crop {crop}" + (" (anamorphic 16:9)" if a.anamorphic else " (filling 4:3)" if fill else ""), flush=True)
         vf = f"crop={crop},"
     else:
         vf = ""
+    if a.anamorphic: fill = True          # 16:9 squeezed into the full frame
     # 640x240 is a 4:3 picture with 2:1 pixels: scale to 640x480's shape, then squash the height
     if fill:
         vf += f"scale={w}:{sh}"
@@ -119,7 +134,7 @@ def main():
     ci8 = not (a.rgb16 or a.tiles)
     if ci8:   # a 256-colour palette per frame, dithered
         vf += ",split[a][b];[a]palettegen=max_colors=256:stats_mode=single:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3"
-    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0)
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0)
     src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
           (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
     # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
@@ -224,6 +239,8 @@ def main():
     TW, TH = 16, 8
     rows, cols = h // TH, w // TW
     mirror = [None, None]     # what the N64 has, per field (progressive: [0])
+    held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
+    stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
     tiles_sent = 0
     last_ack = [0x80000000]
 
@@ -235,24 +252,16 @@ def main():
     def lock_update(slack_us):
         T = lk["per"]
         if a.interlaced:
-            # 480i: the N64 places a field only before the vblank of its own lines, so a field's slots come every
-            # 2 T. Error against that grid: a field just past its slot (slack ~2 T) is "a little late" (send
-            # earlier); a field a whole field out of step (slack ~T + target) needs the schedule moved by T. The
-            # reports trail the sends by a couple of fields: the next few after a shift are ignored.
+            # 480i: the N64 places a field only at every other vblank (its own lines), behind the fields queued
+            # before it. A long wait is NOT "just missed the slot before" (send earlier): the queued fields ahead
+            # hold it back, so sending earlier only fills the queue (the old rule pinned the rate at its limit with
+            # every field ~29 ms late). Sending later always works and drains the queue: steer by the plain wait.
+            # The reports trail the sends by a few fields: steps are small.
             lk["sl"].append(slack_us / 1000)
             if slack_us / 1e6 > T / 2: lk["miss"] += 1
-            if lk["cool"]:
-                lk["cool"] -= 1; return
             err = slack_us / 1e6 - a.lock / 1000
-            while err > T: err -= 2 * T
-            if err > T / 2:
-                lk["pw"] += 1
-                if lk["pw"] >= 3:
-                    lk["due"] += T; lk["pw"] = 0; lk["cool"] = 6; lk["shift"] += 1
-                return
-            lk["pw"] = 0
-            lk["due"] += max(-0.0015, min(0.0015, 0.25 * err))
-            lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.002 * err))
+            lk["due"] += max(-0.0005, min(0.002, 0.25 * err))
+            lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.0005 * max(-0.004, min(0.004, err))))
             lk["err"].append(err * 1000)
             return
         err = slack_us / 1e6 - a.lock / 1000
@@ -278,6 +287,9 @@ def main():
         U = (B - Y) / 1.772; V = (R - Y) / 1.402
         nt = len(Tc)
         if nt == 0: return b""
+        if a.dct:
+            U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
+            return dct.encode(np.clip(np.rint(Y), 0, 255), np.clip(np.rint(U), -128, 127), np.clip(np.rint(V), -128, 127), a.dct)
         if a.yuv422: U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
         else: U = U.reshape(nt, 4, 2, 8, 2).mean((2, 4)); V = V.reshape(nt, 4, 2, 8, 2).mean((2, 4))
         C = np.clip(np.rint(np.stack([U, V], -1)), -128, 127).astype(np.int8).reshape(nt, -1).view(np.uint8)
@@ -309,8 +321,12 @@ def main():
         key = mirror[field] is None or bool(ack & 0x80000000) or (ack & 0x7FFFFFFF) > seq
         if key and not a.interlaced: mirror[1] = None
         T = v.reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)            # rows x cols x 8 x 16
+        lim = a.max_tiles if a.interlaced else 0      # the budget: 480i (split fields: a partial key is fine)
         if key:
             ch = np.ones((rows, cols), bool)
+            # --max-tiles: a keyframe goes out over the next fields too (all its tiles pending, top rows first):
+            # sent whole, a 1200-tile key took longer than a field, the N64 fell behind and asked for the next key
+            if lim: mirror[field] = v.copy(); stale[field][:] = True
         else:
             M = mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)
             if a.tol:
@@ -322,11 +338,31 @@ def main():
                 ch = (d > a.tol).any(axis=(2, 3))
             else:
                 ch = (T != M).any(axis=(2, 3))
+            if lim: ch |= stale[field]
+        if lim and ch.sum() > lim:
+            # over the N64's budget: a key's pending tiles first (top rows first), then the most changed tiles
+            # (largest channel step in the tile); a tile held back gains priority each time so none waits for long
+            if key:
+                mag = np.zeros((rows, cols), np.int64)
+            else:
+                mag = np.zeros((rows, cols), np.int32)
+                fields = ((24, 255), (16, 255), (8, 255)) if a.rgb32 else ((11, 31), (6, 31), (1, 31))
+                for bit, mk in fields:
+                    x = ((T >> bit) & mk).astype(np.int32); y = ((M >> bit) & mk).astype(np.int32)
+                    mag = np.maximum(mag, np.abs(x - y).max(axis=(2, 3)))
+            pr = mag.astype(np.int64) * (1 + held[field])
+            pr = np.where(stale[field], (1 << 40) - np.arange(rows * cols).reshape(rows, cols), pr)
+            pr = np.where(ch, pr, -1)
+            keep = np.argpartition(pr.ravel(), -lim)[-lim:]
+            sel = np.zeros(rows * cols, bool); sel[keep] = True; sel = sel.reshape(rows, cols)
+            held[field][ch & ~sel] += 1
+            ch = sel
+        if lim: held[field][ch] = 0; stale[field][ch] = False
         idx = np.flatnonzero(ch).astype(">u2")
         n = len(idx)
         ib = idx.tobytes(); ib += bytes((-len(ib)) % 8)
-        if key: mirror[field] = v.copy()
-        else:   # the N64's picture: only the tiles sent change (with --tol, unsent tiles keep their old pixels)
+        if key and not lim: mirror[field] = v.copy()
+        elif not key:   # the N64's picture: only the tiles sent change (with --tol, unsent tiles keep their old pixels)
             mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)[ch] = T[ch]
         tiles_sent += n
         if a.yuv: body = yuv_tiles(T[ch])

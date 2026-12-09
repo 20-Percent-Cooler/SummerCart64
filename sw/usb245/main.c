@@ -63,7 +63,7 @@ static inline void piSlow(void) { piWait(); PI_REGS[6] = 0x04; PI_REGS[7] = 0x07
 #define BPP() ((sMode & 16) ? 4 : 2)              /* bytes per pixel: mode bit 4 = 32-bit */
 #define TILE_BYTES (TILE_W * TILE_H * BPP())
 /* bytes per tile on the wire: YUV 4:2:2 256 / 4:2:0 192, 24-bit 384, else as drawn */
-#define WIRE_TILE() ((sMode & 64) ? ((sMode & 128) ? 256u : 192u) : (sMode & 32) ? TILE_W * TILE_H * 3u : (uint32_t)TILE_BYTES)
+#define WIRE_TILE() ((sMode & 256) ? ((sMode & 512) ? 64u : 96u) : (sMode & 64) ? ((sMode & 128) ? 256u : 192u) : (sMode & 32) ? TILE_W * TILE_H * 3u : (uint32_t)TILE_BYTES)
 #define MAX_TILES ((640 / TILE_W) * (240 / TILE_H))
 #define AUD_RING 0x12010000UL
 #define AUD_SIZE 0x40000UL
@@ -108,6 +108,8 @@ static uint32_t sExp[2][MAX_TILES * TILE_W * TILE_H] __attribute__((aligned(16))
 static rspq_syncpoint_t sPaySync[2];
 DEFINE_RSP_UCODE(rsp_expand);
 static uint32_t sExpOvl;   /* rspq overlay id of rsp_expand */
+DEFINE_RSP_UCODE(rsp_dct);
+static uint32_t sDctOvl;   /* rspq overlay id of rsp_dct (--dct decoder; its own overlay: IMEM is 4 KB) */
 static uint32_t sExpCmd;   /* 1 = vector version (if the boot self-test matched), 0 = scalar */
 
 /* reference: packed big-endian RGB -> RGBA8888 */
@@ -143,6 +145,7 @@ static void expandSelfTest(void) {
 
 /* Boot self-test of the RSP YUV command (rsp_expand.S BlitYuvCmd) against a float reference: 4 tiles of a pattern,
  * drawn into a linear buffer (pitch 64 = tile after tile); logs the worst channel error */
+static int sYuvBad[2] = { -1, -1 };   /* self-test result, also on the FPS log line */
 static void yuvSelfTest(int is422) {
     enum { NT = 4 };
     const int tin = is422 ? 256 : 192, crow = is422 ? 1 : 2;
@@ -178,6 +181,7 @@ static void yuvSelfTest(int is422) {
             bad++;
         }
     }
+    sYuvBad[is422] = bad;
     LOG("YUV%s test: %d bad px, worst error %d, %lu us for %d tiles\n", is422 ? "422" : "420", bad, worst, us, NT);
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
 }
@@ -318,13 +322,128 @@ static uint8_t *sPayP[NPB];
 static uint32_t sDst[NPB][MAX_TILES] __attribute__((aligned(16)));   /* RSP blit: framebuffer address per tile */
 static rspq_syncpoint_t sPlSync[NPB];   /* the RSP / RDP is done with buffer i */
 static bool sPlBusy[NPB];
+static volatile uint32_t sFieldBase;   /* 480i split fields (fieldVi): physical address of field 0's half, 0 = off */
+#define FIELD_BYTES (640 * 240 * 4)
 static int sPHead, sPCount;
+/* --dct S|M (mode bits 8/9): fixed-length DCT tiles (dct.py has the format). When a frame's DMA is done the RSP
+ * decodes its tiles (rsp_dct.S, tile code from gen_dct.py) into sDec: Y 8 x 16 bytes, then 8 rows of U and V
+ * (planar, PERM lane order), which the RSP YUV blit takes with a0 bits 20 + 21. rspq runs the two in order. */
+static uint8_t sDec[3][MAX_TILES * 256] __attribute__((aligned(16)));
+
+static bool sNeedDec[3];   /* frame b's tiles are in, not decoded yet */
+/* 480i split fields + DCT: decode and blit in one RSP command (DctBlitCmd), the decoded tiles never leave DMEM. A
+ * field is drawn one field early, during the other field's scan, into its own half (it can't race the beam). */
+static inline bool dctFused(void) { return (sMode & 256) && (sMode & 8) && sFieldBase; }
+/* Queued when frame b is next to be placed: right after the previous frame's blit (at its vblank) or, if that was
+ * already placed, when b's DMA is done. Queued as soon as the DMA was done, a decode sat in the RSP queue ahead of
+ * the next vblank's blit, which then started late and the beam overtook it (torn bands on busy frames). */
+static void dctDecode(int b) {
+    sNeedDec[b] = false;
+    const uint32_t count = sP[b].count, idxBytes = (count * 2 + 7) & ~7u;
+    rspq_write(sDctOvl, 0, (sMode & 512) ? 1 : 0, PhysicalAddr(sPayP[b] + 8 + idxBytes), PhysicalAddr(sDec[b]), count);
+    rspq_flush();
+}
+
+#include "dct_test.h"
+/* Boot self-test of rsp_dct: gen_dct.py's vectors, decoded tiles compared byte for byte */
+static int sDctBad[2] = { -1, -1 };   /* self-test result, also on the FPS log line */
+static void dctSelfTest(int S) {
+    const uint8_t *in = S ? kDctInS : kDctInM, *want = S ? kDctOutS : kDctOutM;
+    const uint32_t inBytes = DCT_TEST_N * (S ? 64 : 96);
+    memcpy(sPay[0], in, inBytes); data_cache_hit_writeback(sPay[0], inBytes);
+    uint8_t *out = sDec[0];
+    memset(out, 0xAA, DCT_TEST_N * 256); data_cache_hit_writeback_invalidate(out, DCT_TEST_N * 256);
+    const uint64_t t0 = get_ticks();
+    rspq_write(sDctOvl, 0, S, PhysicalAddr(sPay[0]), PhysicalAddr(out), DCT_TEST_N);
+    rspq_wait();
+    const unsigned long us = (unsigned long)TICKS_TO_US(get_ticks() - t0);
+    data_cache_hit_invalidate(out, DCT_TEST_N * 256);
+    int bad = 0;
+    for (int i = 0; i < DCT_TEST_N * 256; i++)
+        if (out[i] != want[i]) { if (!bad) LOG("DCT%c first bad byte %d: %02x want %02x\n", S ? 'S' : 'M', i, out[i], want[i]); bad++; }
+    sDctBad[S] = bad;
+    LOG("DCT%c test: %d bad bytes of %d, %lu us for %d tiles\n", S ? 'S' : 'M', bad, DCT_TEST_N * 256, us, DCT_TEST_N);
+}
+
+/* Boot benchmark: RSP time for a full frame (MAX_TILES) of DCT decode, and of the YUV blit of the result. Shown on
+ * every FPS log line. */
+static unsigned long sBenchDct[2], sBenchBlit, sBenchBlitI;
+static unsigned long sBenchFused[2];   /* DctBlitCmd (decode + blit), M / S */
+static unsigned long sBenchFV[8];     /* DctBlitCmd M with bench switches 0..7 (bit 0 no DCT, 1 no YUV, 2 no DMA out) */
+static int sFusedBad[2] = { -1, -1 };   /* DctBlitCmd vs DctCmd + planar BlitYuv: bytes that differ */
+static void fusedSelfTest(int S) {
+    const uint32_t inBytes = DCT_TEST_N * (S ? 64 : 96);
+    memcpy(sPay[0], S ? kDctInS : kDctInM, inBytes); data_cache_hit_writeback(sPay[0], inBytes);
+    uint8_t *a = (uint8_t *)sExp[0], *bb = a + DCT_TEST_N * 512;
+    uint32_t *lst = sExp[1];
+    memset(a, 0x55, DCT_TEST_N * 1024); data_cache_hit_writeback_invalidate(a, DCT_TEST_N * 1024);
+    for (int i = 0; i < DCT_TEST_N; i++) { lst[i] = PhysicalAddr(a) + i * 512; lst[16 + i] = PhysicalAddr(bb) + i * 512; }
+    data_cache_hit_writeback(lst, 128);
+    rspq_write(sDctOvl, 0, S, PhysicalAddr(sPay[0]), PhysicalAddr(sDec[0]), DCT_TEST_N);
+    rspq_write(sExpOvl, 4, 64 | (3u << 20), PhysicalAddr(sDec[0]), PhysicalAddr(lst), DCT_TEST_N);
+    rspq_write(sDctOvl, 1, 64 | (S ? 1u << 16 : 0), PhysicalAddr(sPay[0]), PhysicalAddr(lst + 16), DCT_TEST_N);
+    rspq_wait();
+    data_cache_hit_invalidate(a, DCT_TEST_N * 1024);
+    int bad = 0;
+    for (int i = 0; i < DCT_TEST_N * 512; i++)
+        if (a[i] != bb[i]) { if (!bad) LOG("fused%c first bad byte %d: %02x want %02x\n", S ? 'S' : 'M', i, bb[i], a[i]); bad++; }
+    sFusedBad[S] = bad;
+    LOG("fused%c test: %d bad bytes of %d\n", S ? 'S' : 'M', bad, DCT_TEST_N * 512);
+}
+static void dctBench(void) {
+    for (int S = 0; S < 2; S++) {
+        const uint32_t tb = S ? 64 : 96, inBytes = DCT_TEST_N * tb;
+        for (uint32_t i = 0; i < MAX_TILES; i += DCT_TEST_N)
+            memcpy(sPay[0] + i * tb, S ? kDctInS : kDctInM, inBytes);
+        data_cache_hit_writeback(sPay[0], MAX_TILES * tb);
+        const uint64_t t0 = get_ticks();
+        rspq_write(sDctOvl, 0, S, PhysicalAddr(sPay[0]), PhysicalAddr(sDec[0]), MAX_TILES);
+        rspq_wait();
+        sBenchDct[S] = (unsigned long)TICKS_TO_US(get_ticks() - t0);
+    }
+    uint32_t *lst = sExp[1];
+    for (uint32_t i = 0; i < MAX_TILES; i++) lst[i] = PhysicalAddr(sExp[0]) + i * 512;
+    data_cache_hit_writeback(lst, MAX_TILES * 4);
+    const uint64_t t0 = get_ticks();
+    rspq_write(sExpOvl, 4, 64 | (3u << 20), PhysicalAddr(sDec[0]), PhysicalAddr(lst), MAX_TILES);
+    rspq_wait();
+    sBenchBlit = (unsigned long)TICKS_TO_US(get_ticks() - t0);
+    /* 480i layout: pitch 5120 (every other line of 640 x 32-bit), too long for one strided DMA: 8 row DMAs a tile */
+    for (uint32_t i = 0; i < MAX_TILES; i++) lst[i] = PhysicalAddr(sExp[0]) + (i % 40) * 64;
+    data_cache_hit_writeback(lst, MAX_TILES * 4);
+    const uint64_t t2 = get_ticks();
+    rspq_write(sExpOvl, 4, 5120 | (3u << 20), PhysicalAddr(sDec[0]), PhysicalAddr(lst), MAX_TILES);
+    rspq_wait();
+    sBenchBlitI = (unsigned long)TICKS_TO_US(get_ticks() - t2);
+    for (uint32_t i = 0; i < MAX_TILES; i++) lst[i] = PhysicalAddr(sExp[0]) + i * 512;
+    data_cache_hit_writeback(lst, MAX_TILES * 4);
+    for (int S = 0; S < 2; S++) {
+        const uint32_t tb = S ? 64 : 96;
+        for (uint32_t i = 0; i < MAX_TILES; i += DCT_TEST_N)
+            memcpy(sPay[0] + i * tb, S ? kDctInS : kDctInM, DCT_TEST_N * tb);
+        data_cache_hit_writeback(sPay[0], MAX_TILES * tb);
+        const uint64_t t1 = get_ticks();
+        rspq_write(sDctOvl, 1, 64 | (S ? 1u << 16 : 0), PhysicalAddr(sPay[0]), PhysicalAddr(lst), MAX_TILES);
+        rspq_wait();
+        sBenchFused[S] = (unsigned long)TICKS_TO_US(get_ticks() - t1);
+        if (S) continue;
+        for (int v = 0; v < 8; v++) {
+            const uint64_t t2 = get_ticks();
+            rspq_write(sDctOvl, 1, 64 | ((uint32_t)v << 17), PhysicalAddr(sPay[0]), PhysicalAddr(lst), MAX_TILES);
+            rspq_wait();
+            sBenchFV[v] = (unsigned long)TICKS_TO_US(get_ticks() - t2);
+        }
+    }
+    data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+}
+
 static int sMaxPend = NPB;   /* frames waiting for their vblank: header +0x0C from the Mac (--ahead), 1..NPB */
 static bool sCatchUp;        /* header +0x0C bit 8 (Mac phase-locked): a frame that missed its zone is placed
                               * together with the next one (one late frame costs one frame, not a chain of them) */
 static uint32_t sVblPlaced;   /* for the log: vblanks that placed a frame */
 #define PLACE_LEAD 60   /* half-lines (~1.9 ms) before vblank */
 #define FIELD_FLIP 1    /* 480i field mapping, checked by eye (0 ghosts: each field shown one field late) */
+#define FIELD_SWAP 0    /* 480i split fields: which half the VI shows per field bit; 0 checked by eye 2026-12-08 (1 = combed text) */
 #define VI_CURRENT (*(volatile uint32_t *)0xA4400010)
 #define VI_V_VIDEO (*(volatile uint32_t *)0xA4400028)
 static inline bool piBusy(void) { return PI_REGS[4] & 3; }
@@ -337,7 +456,7 @@ static uint32_t sDmaSrc, sDmaOff, sDmaLen;
 static uint8_t *sDmaDst;
 static void dmaPump(void) {
     if (sDmaB < 0 || piBusy()) return;
-    if (sDmaOff >= sDmaLen) { sP[sDmaB].st = P_READY; sP[sDmaB].tReady = get_ticks(); sDmaB = -1; return; }
+    if (sDmaOff >= sDmaLen) { if ((sMode & 256) && !dctFused()) { sNeedDec[sDmaB] = true; if (sDmaB == sPHead) dctDecode(sDmaB); } sP[sDmaB].st = P_READY; sP[sDmaB].tReady = get_ticks(); sDmaB = -1; return; }
     const uint32_t n = sDmaLen - sDmaOff > DMA_CHUNK ? DMA_CHUNK : sDmaLen - sDmaOff;
     piFast(), dma_read_async(sDmaDst + sDmaOff, sDmaSrc + sDmaOff, n);
     sDmaOff += n;
@@ -347,7 +466,7 @@ static void directReset(void) {
     dma_wait();
     sDmaB = -1;
     sPCount = 0; sPHead = 0; sFb = NULL;
-    for (int i = 0; i < NPB; i++) sPlBusy[i] = false;
+    for (int i = 0; i < NPB; i++) { sPlBusy[i] = false; sNeedDec[i] = false; }
 }
 
 static void directSetup(void) {
@@ -397,19 +516,25 @@ static void directAdvance(bool zone) {
          * after the wrap (line < start) already the next one's. */
         const uint32_t cur = VI_CURRENT, ln = cur & 0x3FF, bit = cur & 1;
         const uint32_t nextBit = (ln < ((VI_V_VIDEO >> 16) & 0x3FF)) ? bit : !bit;
-        if (sP[b].field != ((nextBit ? 0 : 1) ^ FIELD_FLIP)) return;   /* wrong field: wait one vblank */
+        if (sP[b].field != ((nextBit ? 0 : 1) ^ FIELD_FLIP ^ (dctFused() ? 1 : 0) ^ (sFieldBase ? FIELD_SWAP : 0))) return;   /* wrong field: wait one vblank
+                                                                                                * (fused: drawn a field early) */
     }
     const uint32_t count = sP[b].count, idxBytes = (count * 2 + 7) & ~7u;
     const uint16_t *idx = (const uint16_t *)(sPayP[b] + 8);
+    if (sNeedDec[b]) dctDecode(b);
     if (count && sRspBlit) {   /* the RSP DMAs each tile into the framebuffer (24-bit: expanding it first) */
         const bool il = sMode & 8;   /* 480i: a field's tiles go on every other line */
-        const uint32_t pitch = sFb->stride * (il ? 2 : 1), cols = sFb->width / TILE_W;
-        const uint32_t fb = PhysicalAddr(sFb->buffer) + (il ? sP[b].field * sFb->stride : 0);
+        const bool split = il && sFieldBase;   /* 480i split fields (fieldVi): one field = one half */
+        const uint32_t pitch = sFb->stride * (il && !split ? 2 : 1), cols = sFb->width / TILE_W;
+        const uint32_t fb = PhysicalAddr(sFb->buffer) + (split ? sP[b].field * FIELD_BYTES : il ? sP[b].field * sFb->stride : 0);
         for (uint32_t i = 0; i < count; i++)   /* the RSP has no multiply / divide */
             sDst[b][i] = fb + (idx[i] / cols) * TILE_H * pitch + (idx[i] % cols) * TILE_W * BPP();
         data_cache_hit_writeback(sDst[b], count * 4);
-        rspq_write(sExpOvl, (sMode & 64) ? 4 : (sMode & 32) ? 2 : 3, pitch | ((sMode & 128) ? 1u << 20 : 0),
-                   PhysicalAddr(sPayP[b] + 8 + idxBytes),
+        if (dctFused())
+            rspq_write(sDctOvl, 1, pitch | ((sMode & 512) ? 1u << 16 : 0), PhysicalAddr(sPayP[b] + 8 + idxBytes), PhysicalAddr(sDst[b]), count);
+        else
+        rspq_write(sExpOvl, (sMode & 64) ? 4 : (sMode & 32) ? 2 : 3, pitch | ((sMode & 128) ? 1u << 20 : 0) | ((sMode & 256) ? 3u << 20 : 0),
+                   (sMode & 256) ? PhysicalAddr(sDec[b]) : PhysicalAddr(sPayP[b] + 8 + idxBytes),
                    PhysicalAddr(sDst[b]), count);
     } else if (count) {
         placeTiles(sFb, idx, sPayP[b] + 8 + idxBytes, count);
@@ -419,6 +544,7 @@ static void directAdvance(bool zone) {
         rspq_flush();   /* rspq only wakes the RSP on a flush / wait */
     }
     sPHead = (sPHead + 1) % NPB; sPCount--;
+    if (sPCount && sNeedDec[sPHead]) dctDecode(sPHead);   /* the next frame's decode, behind this blit */
     sVblPlaced++;
     sSlackUs = TICKS_TO_US(get_ticks() - sP[b].tReady); sSlackSeq = sP[b].seq;
     if (sEvPending && sP[b].tag == sEvPending) {
@@ -431,6 +557,17 @@ static void directAdvance(bool zone) {
 /* 8-bit frames: palette (512 bytes) + indices, two buffers so the next DMA can't land under the RDP's blit */
 static uint8_t sIdx[2][640 * 240 + 512] __attribute__((aligned(16)));
 
+/* 480i drawn by the RSP: the 640x480 framebuffer is used as two 640x240 field buffers (field 0 = first half), not
+ * line-interleaved, so a tile is one strided DMA (the interleaved pitch, 2 lines, is too long for the RSP's DMA and
+ * took 8 row DMAs a tile: ~5 ms more per field). The VI reads its field 1:1 (Y scale 0x400) from the half this
+ * handler points it at; it is registered before display_init, so it runs after libdragon's own VI handler (callbacks
+ * are called newest first) and has the last word on VI_ORIGIN. */
+static void fieldVi(void) {
+    if (!sFieldBase) return;
+    const bool field = VI_CURRENT & 1;
+    *(volatile uint32_t *)0xA4400004 = sFieldBase + ((field ^ FIELD_SWAP) ? 0 : FIELD_BYTES);   /* same field choice as libdragon */
+}
+
 static void setMode(int mode) {
     if (mode == sMode) return;
     if (sMode >= 0) { directReset(); rspq_wait(); display_close(); }
@@ -439,6 +576,9 @@ static void setMode(int mode) {
      * tiles go through the RDP (progressive only; 480i keeps the field masters) */
     const bool rspBlit = (mode & 4) && (!(mode & 16) || (mode & 32) || (mode & 64));
     const bool direct = rspBlit || ((mode & 4) && !(mode & 8));
+    sFieldBase = 0;
+    unregister_VI_handler(fieldVi);
+    register_VI_handler(fieldVi);   /* before display_init: runs after libdragon's handler */
     display_init((mode & 8) ? RESOLUTION_640x480 : (mode & 1) ? RESOLUTION_640x240 : RESOLUTION_320x240,
                  (mode & 16) ? DEPTH_32_BPP : DEPTH_16_BPP, direct ? 1 : 3, GAMMA_NONE,
                  (mode & 1) ? FILTERS_DISABLED : FILTERS_RESAMPLE);   /* libdragon: DISABLED only above 320 wide */
@@ -450,6 +590,10 @@ static void setMode(int mode) {
         rdpq_attach_clear(sFb, NULL);
         rdpq_detach_wait();
         display_show(sFb);
+        if ((mode & 8) && rspBlit && (mode & 16)) {   /* split fields (32-bit only: FIELD_BYTES) */
+            *(volatile uint32_t *)0xA4400034 = 0x400;   /* VI_Y_SCALE 1:1: a field's 240 lines in a row */
+            sFieldBase = PhysicalAddr(sFb->buffer);
+        }
     }
 }
 
@@ -467,9 +611,10 @@ int main(void) {
     audio_init(AUD_RATE, 4);
     rdpq_init();
     sExpOvl = rspq_overlay_register(&rsp_expand);
+    sDctOvl = rspq_overlay_register(&rsp_dct);
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));   /* no dirty CPU lines over what the RSP writes */
     expandSelfTest();
-    yuvSelfTest(0); yuvSelfTest(1);
+    yuvSelfTest(0); yuvSelfTest(1); dctSelfTest(0); dctSelfTest(1); fusedSelfTest(0); fusedSelfTest(1); dctBench();
     LOG("AUD buffer %d samples\n", audio_get_buffer_length());
     PI_REGS[5] = 0x10; piSlow();   /* lat 0x10 always; piFast() before each DMA read (~22.5 MB/s, PI prefetch gateware) */
     setMode(0);
@@ -562,7 +707,7 @@ int main(void) {
         const uint32_t seq = io_read(HDR + 4);
         if (seq == last) goto stats;
         lastFrame = get_ticks(); idle = false;
-        const int mode = io_read(HDR + 8) & 255;
+        const int mode = io_read(HDR + 8) & 0x3FF;
         {
             const uint32_t ah = io_read(HDR + 12), n = ah & 0xFF;
             sMaxPend = (n >= 1 && n <= NPB) ? (int)n : NPB;
@@ -640,8 +785,10 @@ int main(void) {
                        TICKS_TO_US(sE2ESum) / 1000.0f / sE2EN, TICKS_TO_US(sE2EMin) / 1000.0f, TICKS_TO_US(sE2EMax) / 1000.0f);
                 sE2ESum = 0; sE2EN = 0; sE2EMin = ~0ULL; sE2EMax = 0;
             }   /* direct: vblanks that placed a frame */
-            LOG("FPS %lu applied %lu seq %lu under %lu\n", (unsigned long)(shown / 5), (unsigned long)(applied / 5),
-                   (unsigned long)last, (unsigned long)sAudUnder);
+            LOG("FPS %lu applied %lu seq %lu under %lu | RSP us/frame dctM %lu dctS %lu blit %lu (480i %lu), test bad dct %d %d yuv %d %d\n", (unsigned long)(shown / 5), (unsigned long)(applied / 5),
+                   (unsigned long)last, (unsigned long)sAudUnder, sBenchDct[0], sBenchDct[1], sBenchBlit, sBenchBlitI, sDctBad[0], sDctBad[1], sYuvBad[0], sYuvBad[1]);
+            LOG("fused us/frame M %lu S %lu, test bad %d %d | M skip(dct,yuv,out) 0:%lu 1:%lu 2:%lu 3:%lu 4:%lu 5:%lu 6:%lu 7:%lu\n", sBenchFused[0], sBenchFused[1], sFusedBad[0], sFusedBad[1],
+                sBenchFV[0], sBenchFV[1], sBenchFV[2], sBenchFV[3], sBenchFV[4], sBenchFV[5], sBenchFV[6], sBenchFV[7]);
             shown = applied = 0; t0 = now;
         }
     }

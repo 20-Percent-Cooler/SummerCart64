@@ -15,7 +15,8 @@
         RSPQ_DefineCommand BlitYuvCmd, 16       # 0x4: same for YUV tiles -> RGBA8888: a0 bit 20 = 4:2:2 (256 bytes a
                                                 #      tile), else 4:2:0 (192 bytes). Tile: Y 8 rows x 16 (unsigned), then
                                                 #      chroma rows of 8 interleaved (U, V) signed pairs (U-128, V-128):
-                                                #      4 rows (4:2:0) or 8 (4:2:2)
+                                                #      4 rows (4:2:0) or 8 (4:2:2). a0 bit 21 (4:2:2 only): planar
+                                                #      chroma rows (U 8, V 8, each in gen_dct.py PERM order: rsp_dct.S)
     RSPQ_EndOverlayHeader
 
     RSPQ_EmptySavedState
@@ -324,9 +325,9 @@ COut:
     subu a3, a3, v0
     .endfunc
 
-    # BlitYuvCmd: 2 tiles at a time: DMA in, convert each row of 16 pixels with the vector unit (chroma pairs are
-    # duplicated across two pixels by the .q0 / .q1 element selectors), sfv scatters each channel to every 4th byte
-    # (RGBA), then one DMA out per tile like Blit24Cmd.
+    # BlitYuvCmd: 2 tiles at a time: DMA in, convert the rows with the vector unit (chroma pairs are duplicated
+    # across two pixels by the .q0 / .q1 element selectors; row loops from gen_yuv.py), sfv scatters each channel
+    # to every 4th byte (RGBA; alpha preset), then one DMA out per tile like Blit24Cmd.
     .func BlitYuvCmd
 BlitYuvCmd:
     move v1, ra
@@ -337,6 +338,8 @@ BlitYuvCmd:
     lqv $v08, 0x30,t1
     lqv $v09, 0x40,t1
     andi t9, a0, 0xFFFF                         # pitch
+    lui t1, 0x20
+    and t7, a0, t1                              # t7 != 0: planar chroma
     lui t1, 0x10
     and a0, a0, t1                              # a0 != 0: 4:2:2
     li k0, 192                                  # bytes per tile in
@@ -344,114 +347,63 @@ BlitYuvCmd:
     nop
     li k0, 256
 1:
-    li s5, 0
-YNext:
+    vnor $v15, vzero, vzero                     # BUF_OUT all 0xFF: the alpha bytes stay, sfv writes R, G, B
+    li t1, 1024
+2:
+    addiu t1, t1, -16
+    addiu t2, t1, %lo(BUF_OUT)
+    bnez t1, 2b
+    sqv $v15, 0,t2
+    li s5, 0                                    # tile number * 4 (IDXBUF offset)
     blez a3, YDone
-    andi t1, s5, 255
-    bnez t1, 1f
-    nop
+    li t6, 0                                    # buffer half of this tile
+    li s7, 0                                    # row DMAs pending (480i: fp = DMEM, t5 = RDRAM of the next)
     move s0, a2
     li s4, %lo(IDXBUF)
-    jal DMAIn
+    jal DMAIn                                   # the first 64 tile addresses
     li t0, 255
     addiu a2, a2, 256
-1:
-    li v0, 2
-    slt t1, a3, v0
-    beqz t1, 2f
-    nop
-    move v0, a3
-2:
-    move t5, k0                                 # in bytes = n * k0
-    li t1, 2
-    bne v0, t1, 3f
-    nop
-    addu t5, t5, k0
-3:
-    sll t6, v0, 9                               # out bytes = n * 512
     move s0, a1
     li s4, %lo(BUF_IN)
-    jal DMAIn                                   # waits for the previous tiles' DMA out
-    addiu t0, t5, -1
-
-    li s1, %lo(BUF_IN)
-    li s2, %lo(BUF_OUT)
-    move fp, v0                                 # tiles left in this chunk
+    jal DMAIn                                   # the first tile: waited for
+    addiu t0, k0, -1
+    # One tile a pass, double-buffered: while tile i converts from IN[i & 1] into OUT[i & 1], tile i + 1 loads
+    # into the other half and tile i - 1 goes out. Issuing the next load waits for the DMA queue (2 deep) to be
+    # "not full", which means this tile's load (queued before the previous tile's output) is done.
+YNext:
+    li t1, 1
+    slt t1, t1, a3
+    beqz t1, 1f                                 # last tile: just wait for its input
+    xori t1, t6, 1
+    addu s0, a1, k0
+    sll t1, t1, 8
+    addiu s4, t1, %lo(BUF_IN)
+    jal DMAInAsync
+    addiu t0, k0, -1
+    j 2f
+    nop
+1:
+    jal DMAWaitIdle
+    nop
+2:
+    sll t1, t6, 8
+    addiu s1, t1, %lo(BUF_IN)
+    sll t1, t6, 9
+    addiu s2, t1, %lo(BUF_OUT)
 YTile:
-    move t3, s1                                 # luma row
-    addiu t4, s1, 128                           # chroma row
-    move t8, s2                                 # R bytes (output row)
-    li s6, 8
-YRow:
-    addiu k1, t8, 1                             # G
-    addiu s3, t8, 2                             # B
-    addiu s7, t8, 3                             # A
-    luv $v01, 0,t3
-    luv $v02, 8,t3
-    lpv $v03, 0,t4
-    lpv $v04, 8,t4
-    # pixels 0-7
-    vmulf $v13, $v05, $v03.q1
-    vadd $v10, $v01, $v13
-    vge $v10, $v10, vzero
-    vmulf $v13, $v06, $v03.q0
-    vadd $v12, $v01, $v13
-    vge $v12, $v12, vzero
-    vmulf $v13, $v07, $v03.q0
-    vmacf $v13, $v08, $v03.q1
-    vadd $v11, $v01, $v13
-    vge $v11, $v11, vzero
-    sfv $v10, 0, 0, t8
-    sfv $v10, 8, 16, t8
-    sfv $v11, 0, 0, k1
-    sfv $v11, 8, 16, k1
-    sfv $v12, 0, 0, s3
-    sfv $v12, 8, 16, s3
-    sfv $v09, 0, 0, s7
-    sfv $v09, 8, 16, s7
-    # pixels 8-15
-    vmulf $v13, $v05, $v04.q1
-    vadd $v10, $v02, $v13
-    vge $v10, $v10, vzero
-    vmulf $v13, $v06, $v04.q0
-    vadd $v12, $v02, $v13
-    vge $v12, $v12, vzero
-    vmulf $v13, $v07, $v04.q0
-    vmacf $v13, $v08, $v04.q1
-    vadd $v11, $v02, $v13
-    vge $v11, $v11, vzero
-    sfv $v10, 0, 32, t8
-    sfv $v10, 8, 48, t8
-    sfv $v11, 0, 32, k1
-    sfv $v11, 8, 48, k1
-    sfv $v12, 0, 32, s3
-    sfv $v12, 8, 48, s3
-    sfv $v09, 0, 32, s7
-    sfv $v09, 8, 48, s7
-
-    addiu t3, t3, 16
-    addiu t8, t8, 64
-    bnez a0, 4f                                 # 4:2:2: a chroma row per luma row
-    andi t1, s6, 1                              # 4:2:0: next chroma row after rows 1, 3, 5, 7 (s6 odd)
-    beqz t1, 5f
+    move t3, s1                                 # luma rows
+    addiu t4, s1, 128                           # chroma rows
+    move t8, s2                                 # R bytes (output rows)
+    li s6, 4                                    # passes of 2 rows (rsp_yuvrow.inc)
+    bnez t7, YRowP
     nop
-4:
-    addiu t4, t4, 16
-5:
-    addiu s6, s6, -1
-    bnez s6, YRow
+    bnez a0, YRow422
     nop
-    addu s1, s1, k0
-    addiu fp, fp, -1
-    bnez fp, YTile
-    addiu s2, s2, 512
-
-    li s6, %lo(BUF_OUT)
-    addu s7, s6, t6
-YOut:
+#include "rsp_yuvrow.inc"
+YTileEnd:
     andi t1, s5, 255
     lw s0, %lo(IDXBUF)(t1)
-    move s4, s6
+    move s4, s2
     slti t1, t9, 4096 + 64
     beqz t1, YRows
     nop
@@ -460,27 +412,58 @@ YOut:
     li t0, 0x703F                               # DMA_SIZE(64, 8)
     j YTileDone
     nop
-YRows:
-    li s3, 8
-YRow1:
-    jal DMAOutAsync
-    li t0, 63
-    addu s0, s0, t9
-    addiu s3, s3, -1
-    bnez s3, YRow1
-    addiu s4, s4, 64
+YRows:                                          # pitch too long for one strided DMA (480i): 8 row DMAs,
+    move t5, s0                                 # issued 2 per pass while the next tile converts (YDmaPair)
+    move fp, s2
+    li s7, 8
 YTileDone:
-    addiu s6, s6, 512
-    bne s6, s7, YOut
     addiu s5, s5, 4
-
-    addu a1, a1, t5
+    addu a1, a1, k0
+    addiu a3, a3, -1
+    blez a3, YFlush
+    xori t6, t6, 1
+    andi t1, s5, 255
+    bnez t1, YNext
+    nop
+    move s0, a2
+    li s4, %lo(IDXBUF)
+    jal DMAIn                                   # the next 64 tile addresses (waits for the queue: fine)
+    li t0, 255
     j YNext
-    subu a3, a3, v0
+    addiu a2, a2, 256
 
+YFlush:                                         # the last tile's pending rows
+    jal YDmaPair
+    nop
+    bnez s7, YFlush
+    nop
 YDone:
     jal DMAWaitIdle
     nop
     jr v1
+    nop
+    .endfunc
+
+    # YDmaPair: up to 2 pending row DMAs (s7 left, fp = DMEM row, t5 = RDRAM row, t9 = pitch). Clobbers k1, s0,
+    # s4, t0, t1.
+    .func YDmaPair
+YDmaPair:
+    beqz s7, 1f
+    move k1, ra
+    move s0, t5
+    move s4, fp
+    jal DMAOutAsync
+    li t0, 63
+    addu t5, t5, t9
+    addiu fp, fp, 64
+    move s0, t5
+    move s4, fp
+    jal DMAOutAsync
+    li t0, 63
+    addu t5, t5, t9
+    addiu fp, fp, 64
+    addiu s7, s7, -2
+1:
+    jr k1
     nop
     .endfunc
