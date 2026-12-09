@@ -68,6 +68,9 @@ def main():
     ap.add_argument("--interlaced", action="store_true",
                     help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
                          "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
+    ap.add_argument("--e2e", action="store_true",
+                    help="latency test: paint a small white/black box top-left into the frame after each N64 event (the N64 "
+                         "logs event -> screen times as E2E); off by default")
     ap.add_argument("--tol", type=int, default=0,
                     help="tiles: a tile counts as unchanged if no channel moved more than this many 5-bit steps "
                          "(0 = exact; 1 halves the tiles of a lossy recording: its encoder noise touches every tile)")
@@ -183,7 +186,8 @@ def main():
             for l in lines:
                 t = l.decode("ascii", "replace").strip()
                 if t.startswith("EV "):      # end-to-end test event: answer in the very next frame
-                    echo[0] = int(t[3:]); continue
+                    if a.e2e: echo[0] = int(t[3:])
+                    continue
                 if t.startswith("PONG "):    # latency probe: round trip Mac -> SDRAM -> N64 -> USB log -> Mac
                     now = time.perf_counter()
                     f = t.split()
