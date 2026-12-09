@@ -380,6 +380,7 @@ static void dctSelfTest(int P) {
 static unsigned long sBenchDct[3], sBenchBlit, sBenchBlitI;
 static unsigned long sBenchFused[3];   /* DctBlitCmd (decode + blit) per profile */
 static unsigned long sBenchCopy;   /* CopyCmd, 1200 tiles */
+static int sCopyBad = -1;   /* CopyCmd self-test (odd + even x): pixels wrong */
 static unsigned long sBenchFV[8];     /* DctBlitCmd M with bench switches 0..7 (bit 0 no DCT, 1 no YUV, 2 no DMA out) */
 static int sFusedBad[3] = { -1, -1, -1 };   /* DctBlitCmd vs DctCmd + planar BlitYuv: bytes that differ */
 static void fusedSelfTest(int P) {
@@ -456,6 +457,29 @@ static void dctBench(void) {
         rspq_write(sExpOvl, 5, 2560, PhysicalAddr(L), 0, MAX_TILES);
         rspq_wait();
         sBenchCopy = (unsigned long)TICKS_TO_US(get_ticks() - t3);
+        /* self-test: tile rows 1-2, odd tiles shifted (+3, +1), even ones (-2, -1), from a pattern in sExp[1] */
+        uint32_t *src = sExp[1], *dst = sExp[0];
+        for (uint32_t i = 0; i < 640 * 240; i++) src[i] = i * 2654435761u;
+        memset(dst, 0, 640 * 240 * 4);
+        data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
+        for (uint32_t k = 0; k < 80; k++) {
+            const uint32_t t = 40 + k, x = (t % 40) * 16, y = (t / 40) * 8;
+            const int dx = (k & 1) ? 3 : -2, dy = (k & 1) ? 1 : -1;
+            L[2 * k] = PhysicalAddr(src) + ((y + dy) * 640 + x + dx) * 4; L[2 * k + 1] = PhysicalAddr(dst) + (y * 640 + x) * 4;
+        }
+        data_cache_hit_writeback(L, 80 * 8);
+        rspq_write(sExpOvl, 5, 2560, PhysicalAddr(L), 0, 80);
+        rspq_wait();
+        data_cache_hit_invalidate(dst, 640 * 240 * 4);
+        int bad = 0;
+        for (uint32_t k = 0; k < 80; k++) {
+            const uint32_t t = 40 + k, x0 = (t % 40) * 16, y0 = (t / 40) * 8;
+            const int dx = (k & 1) ? 3 : -2, dy = (k & 1) ? 1 : -1;
+            for (uint32_t y = y0; y < y0 + 8; y++)
+                for (uint32_t x = x0; x < x0 + 16; x++)
+                    if (dst[y * 640 + x] != src[(y + dy) * 640 + x + dx]) bad++;
+        }
+        sCopyBad = bad;
     }
     data_cache_hit_writeback_invalidate(sExp, sizeof(sExp));
 }
@@ -840,7 +864,7 @@ int main(void) {
             }   /* direct: vblanks that placed a frame */
             LOG("FPS %lu applied %lu seq %lu under %lu | RSP us/frame dctM %lu dctS %lu dctL %lu blit %lu (480i %lu), test bad dct %d %d %d yuv %d %d\n", (unsigned long)(shown / 5), (unsigned long)(applied / 5),
                    (unsigned long)last, (unsigned long)sAudUnder, sBenchDct[0], sBenchDct[1], sBenchDct[2], sBenchBlit, sBenchBlitI, sDctBad[0], sDctBad[1], sDctBad[2], sYuvBad[0], sYuvBad[1]);
-            LOG("fused us/frame M %lu S %lu L %lu, copy %lu, test bad %d %d %d | M skip(dct,yuv,out) 0:%lu 1:%lu 2:%lu 3:%lu 4:%lu 5:%lu 6:%lu 7:%lu\n", sBenchFused[0], sBenchFused[1], sBenchFused[2], sBenchCopy, sFusedBad[0], sFusedBad[1], sFusedBad[2],
+            LOG("fused us/frame M %lu S %lu L %lu, copy %lu (test bad %d), test bad %d %d %d | M skip(dct,yuv,out) 0:%lu 1:%lu 2:%lu 3:%lu 4:%lu 5:%lu 6:%lu 7:%lu\n", sBenchFused[0], sBenchFused[1], sBenchFused[2], sBenchCopy, sCopyBad, sFusedBad[0], sFusedBad[1], sFusedBad[2],
                 sBenchFV[0], sBenchFV[1], sBenchFV[2], sBenchFV[3], sBenchFV[4], sBenchFV[5], sBenchFV[6], sBenchFV[7]);
             if (sDmaN) LOG("payload DMA: %lu frames, avg %lu us %lu KB (%lu KB/ms), max %lu us\n", (unsigned long)sDmaN,
                 (unsigned long)(sDmaUsSum / sDmaN), (unsigned long)(sDmaBytes / sDmaN / 1024),

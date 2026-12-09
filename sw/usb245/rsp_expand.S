@@ -18,8 +18,8 @@
                                                 #      4 rows (4:2:0) or 8 (4:2:2). a0 bit 21 (4:2:2 only): planar
                                                 #      chroma rows (U 8, V 8, each in gen_dct.py PERM order: rsp_dct.S)
         RSPQ_DefineCommand CopyCmd, 16          # 0x5: tile copies inside a 32-bit framebuffer (pans): a0 low 16 bits
-                                                #      = pitch, a1 = u32 (src, dst) RDRAM pairs (8-byte aligned: even
-                                                #      x), a3 = tiles
+                                                #      = pitch, a1 = u32 (src, dst) RDRAM pairs, a3 = tiles; dst
+                                                #      8-byte aligned, src any pixel (odd x: shifted in DMEM)
     RSPQ_EndOverlayHeader
 
     RSPQ_EmptySavedState
@@ -304,10 +304,13 @@ KNext:
 1:
     andi t3, s5, 255
     lw s0, %lo(IDXBUF)(t3)                      # source
+    andi t4, s0, 7
+    bnez t4, KOdd
     li s4, %lo(BUF_OUT)
     move t1, t9
     jal DMAInAsync
     li t0, 0x703F                               # DMA_SIZE(64, 8)
+KOut:
     lw s0, %lo(IDXBUF + 4)(t3)                  # destination
     li s4, %lo(BUF_OUT)
     move t1, t9
@@ -320,6 +323,39 @@ KDone:
     jal DMAWaitIdle
     nop
     jr v1
+    nop
+    # odd x (source 4 bytes off the DMA's 8-byte grid): 8 rows of 72 bytes from the aligned address below into
+    # BUF_IN (waited for: the queue runs in order, so the last copy's write is done too), then each row's 64 bytes
+    # from offset 4 into BUF_OUT by unaligned vector loads (lqv + lrv)
+KOdd:
+    li t2, -8
+    and s0, s0, t2
+    li s4, %lo(BUF_IN)
+    move t1, t9
+    jal DMAIn
+    li t0, 0x7047                               # DMA_SIZE(72, 8)
+    andi t3, s5, 255                            # (DMAIn clobbers t2 only; t3 kept for clarity)
+    li t5, %lo(BUF_IN) + 4
+    li t6, %lo(BUF_OUT)
+    li t7, 8
+2:
+    lqv $v01, 0,t5
+    lrv $v01, 16,t5
+    lqv $v02, 16,t5
+    lrv $v02, 32,t5
+    lqv $v03, 32,t5
+    lrv $v03, 48,t5
+    lqv $v04, 48,t5
+    lrv $v04, 64,t5
+    sqv $v01, 0,t6
+    sqv $v02, 16,t6
+    sqv $v03, 32,t6
+    sqv $v04, 48,t6
+    addiu t7, t7, -1
+    addiu t5, t5, 72
+    bnez t7, 2b
+    addiu t6, t6, 64
+    j KOut
     nop
     .endfunc
 

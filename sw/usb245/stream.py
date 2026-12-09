@@ -101,6 +101,13 @@ def main():
     ap.add_argument("--fast-tol", type=int, default=16, metavar="N",
                     help="480i --dct L/M, a field over budget: leave out tiles that changed by <= 8, 12 ... N steps "
                          "before dropping to a cheaper profile (default 16; 0 = off: straight to the cheaper profile)")
+    ap.add_argument("--copies", type=int, default=1, choices=(0, 1),
+                    help="480i --dct: tiles that are the N64's last picture shifted (pans) go as copies (the RSP copies "
+                         "4.7 us a tile vs ~15 for DCT); 0 = off")
+    ap.add_argument("--copy-tol", type=float, default=3.0, help="tile copy: mean channel difference allowed (8-bit)")
+    ap.add_argument("--copy-max", type=int, default=40, help="tile copy: largest channel difference allowed")
+    ap.add_argument("--copy-range", type=int, default=64, help="tile copy: motion search, pixels across")
+    ap.add_argument("--copy-range-y", type=int, default=32, help="tile copy: motion search, field lines")
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
@@ -256,7 +263,7 @@ def main():
     held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
     stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
     tiles_sent = 0
-    prof_s = [0]; prof_m = [0]; fast_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
+    prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
     last_ack = [0x80000000]
 
     # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
@@ -321,6 +328,49 @@ def main():
         else: v[:16, :32] = 0xFFFF if n & 1 else 0x0001
         return n
 
+    def luma(img):
+        b = img.view(np.uint8).reshape(img.shape + (4,)).astype(np.float32)   # little-endian u32: R in byte 3
+        return 0.299 * b[..., 3] + 0.587 * b[..., 2] + 0.114 * b[..., 1]
+
+    def find_copies(v, Mi, ch):
+        """480i tile copy (pans): the global motion between this field and the N64's last picture of it (Mi), by
+        phase correlation on half-size luma, refined at full size (any dx: the RSP shifts odd x in DMEM).
+        -> (copy mask, the shifted picture's tiles, dx, dy) or None. A copy reads (x + dx, y + dy) into (x, y)."""
+        H_, W_ = v.shape
+        Lc, Lm = luma(v), luma(Mi)
+        hc = Lc.reshape(H_ // 2, 2, W_ // 2, 2).mean((1, 3)); hm = Lm.reshape(H_ // 2, 2, W_ // 2, 2).mean((1, 3))
+        R = np.fft.rfft2(hc - hc.mean()) * np.conj(np.fft.rfft2(hm - hm.mean())); R /= np.abs(R) + 1e-6
+        r = np.fft.irfft2(R, s=hc.shape)
+        h2, w2 = hc.shape; ry, rx = a.copy_range_y // 2, a.copy_range // 2
+        r[ry + 1:h2 - ry] = -1; r[:, rx + 1:w2 - rx] = -1
+        py, px = np.unravel_index(np.argmax(r), r.shape)
+        py = py - h2 if py > h2 // 2 else py; px = px - w2 if px > w2 // 2 else px
+        best = None
+        for ddy in range(-2 * py - 1, -2 * py + 2):     # cur(y, x) = mirror(y + dy, x + dx)
+            for ddx in range(-2 * px - 1, -2 * px + 2):
+                if (ddx, ddy) == (0, 0) or abs(ddy) > a.copy_range_y or abs(ddx) > a.copy_range: continue
+                y0, y1 = max(0, -ddy), min(H_, H_ - ddy); x0, x1 = max(0, -ddx), min(W_, W_ - ddx)
+                e = np.abs(Lc[y0:y1:2, x0:x1:2] - Lm[y0 + ddy:y1 + ddy:2, x0 + ddx:x1 + ddx:2]).mean()
+                if best is None or e < best[0]: best = (e, ddx, ddy)
+        if best is None: return None
+        _, dx, dy = best
+        ty, tx = np.mgrid[0:rows, 0:cols]
+        ok = ch & (ty * TH + dy >= 0) & (ty * TH + dy + TH <= H_) & (tx * TW + dx >= 0) & (tx * TW + dx + TW <= W_)
+        ys, xs = np.nonzero(ok)
+        if not len(ys): return None
+        # the candidate tiles only: source blocks gathered from the mirror at the shifted positions
+        yy = (ys * TH + dy)[:, None, None] + np.arange(TH)[None, :, None]
+        xx = (xs * TW + dx)[:, None, None] + np.arange(TW)[None, None, :]
+        Sb = Mi[yy, xx]                                            # n x 8 x 16
+        Tb = v.reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)[ys, xs]
+        d = np.abs(Tb.view(np.uint8).reshape(-1, TH, TW, 4)[..., 1:].astype(np.int16)
+                   - Sb.view(np.uint8).reshape(-1, TH, TW, 4)[..., 1:].astype(np.int16))
+        good = (d.mean(axis=(1, 2, 3)) <= a.copy_tol) & (d.max(axis=(1, 2, 3)) <= a.copy_max)
+        if not good.any(): return None
+        cp = np.zeros((rows, cols), bool); cp[ys[good], xs[good]] = True
+        St = np.zeros((rows, cols, TH, TW), Mi.dtype); St[ys[good], xs[good]] = Sb[good]
+        return cp, St, dx, dy
+
     def tiles_frame(v, seq, field=0, tag=0):
         """v: H x W uint16 (RGBA5551). Waits for the N64 (at most 3 frames ahead), returns the slot payload."""
         nonlocal mirror, tiles_sent
@@ -343,6 +393,7 @@ def main():
         lim = a.max_tiles if a.interlaced else 0      # the budget: 480i (split fields: a partial key is fine)
         prof = a.dct
         tmag = None
+        bscale = 1.0
         if key:
             ch = np.ones((rows, cols), bool)
             # --max-tiles: a keyframe goes out over the next fields too (all its tiles pending, top rows first):
@@ -361,6 +412,15 @@ def main():
             else:
                 ch = (T != M).any(axis=(2, 3))
             if lim: ch |= stale[field]
+        cpy = None
+        if a.copies and a.interlaced and a.dct and not key and ch.any() and not stale[field].any():
+            cpy = find_copies(v, mirror[field], ch)
+            if cpy is not None:
+                ch = ch & ~cpy[0]
+                ncp = int(cpy[0].sum()); copies_n[0] += ncp
+                # a copy costs the RSP 4.7 us against ~15 for a DCT tile: the DCT budgets shrink by that time
+                bscale = max(0.0, 1 - ncp * 4.7 / 14300)
+                lim = int(lim * bscale)
         if lim and ch.sum() > lim and a.dct in ("L", "M") and tmag is not None and a.fast_tol > a.tol:
             # over the budget in motion: first leave out the tiles that changed least (a small step is invisible
             # while things move; they follow once the picture calms down), then a cheaper profile. The profile
@@ -369,7 +429,7 @@ def main():
             steps = [(a.dct, t) for t in ts[:2]] + ([("M", t) for t in ts[:2]] if a.dct == "L" else []) + [("S", t) for t in ts[1:]]
             for pf, t in steps:
                 c2 = (ch & (tmag > t)) | stale[field]
-                bud = max(lim, a.max_tiles_s) if pf == "S" else BUDGET[pf]
+                bud = max(lim, int(a.max_tiles_s * bscale)) if pf == "S" else int(BUDGET[pf] * bscale)
                 if c2.sum() <= bud:
                     held[field][ch & ~c2] += 1
                     ch = c2; lim = bud; fast_n[0] += 1
@@ -378,10 +438,10 @@ def main():
                     break
         if lim and ch.sum() > lim and a.dct in ("L", "M") and a.max_tiles_s:
             # over the budget: the whole field as the next cheaper profile that takes all of it (L -> M -> S)
-            if a.dct == "L" and ch.sum() <= BUDGET["M"]:
-                prof = "M"; lim = BUDGET["M"]; prof_m[0] += 1
+            if a.dct == "L" and ch.sum() <= int(BUDGET["M"] * bscale):
+                prof = "M"; lim = int(BUDGET["M"] * bscale); prof_m[0] += 1
             else:
-                prof = "S"; lim = max(lim, a.max_tiles_s); prof_s[0] += 1
+                prof = "S"; lim = max(lim, int(a.max_tiles_s * bscale)); prof_s[0] += 1
         if lim and ch.sum() > lim:
             # over the N64's budget: a key's pending tiles first (top rows first), then the most changed tiles
             # (largest channel step in the tile); a tile held back gains priority each time so none waits for long
@@ -406,12 +466,23 @@ def main():
         ib = idx.tobytes(); ib += bytes((-len(ib)) % 8)
         if key and not lim: mirror[field] = v.copy()
         elif not key:   # the N64's picture: only the tiles sent change (with --tol, unsent tiles keep their old pixels)
-            mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)[ch] = T[ch]
+            mv = mirror[field].reshape(rows, TH, cols, TW).transpose(0, 2, 1, 3)
+            if cpy is not None: mv[cpy[0]] = cpy[1][cpy[0]]   # copies: the old picture, shifted (St is a copy)
+            mv[ch] = T[ch]
         tiles_sent += n
         if a.yuv: body = yuv_tiles(T[ch], prof)
         elif a.rgb24: body = np.ascontiguousarray(T[ch].astype(">u4").view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
         else: body = T[ch].astype(">u4" if a.rgb32 else ">u2").tobytes()
-        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (tag << 8)) + ib + body
+        cs = b""
+        if cpy is not None:
+            # in an order where no copy reads what an earlier one wrote: rows / columns in the motion's direction
+            cm, _, dx, dy = cpy
+            ys, xs = np.nonzero(cm)
+            o = np.lexsort(((xs if dx >= 0 else -xs), (ys if dy >= 0 else -ys)))
+            ent = np.zeros(len(o), dtype=[("t", ">u2"), ("dx", ">i2"), ("dy", ">i2"), ("z", ">u2")])
+            ent["t"] = ys[o] * cols + xs[o]; ent["dx"] = dx; ent["dy"] = dy
+            cs = struct.pack(">II", len(o), 0) + ent.tobytes()
+        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (16 if cs else 0) | (tag << 8)) + cs + ib + body
 
     if a.tiles:
         c.cmd("C", 1, 1)                                        # ROM_WRITE_ENABLE: the N64 writes its ACK
@@ -525,7 +596,7 @@ def main():
                 raise SystemExit(1)     # run.sh starts a fresh process
         n += 1
         if time.time() - t0 >= 5:
-            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
             print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
                   " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
             if lk["sl"]:
@@ -551,7 +622,7 @@ def main():
                   f"{1000 * pmax['late']:.1f}, > 4 ms {pmax['n_late']}", flush=True)
             for k in pmax: pmax[k] = 0
             for k in prof: prof[k] = 0.0
-            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0
+            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0
             n, t0 = 0, time.time()
 
 
