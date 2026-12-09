@@ -64,6 +64,9 @@ The SDRAM layout and the mode bits are documented at the top of `main.c`.
   with the RDP. Measured: 60 fps.
 - `--rgb32` / `--rgb24` / `--yuv` (with `--tiles`): 32-bit framebuffers. Measured with the 24-bit wire:
   59.8 fps shown, one frame every vblank.
+- `--yuv` sends YUV 4:2:0 (colour at half resolution both ways: half the data of `--rgb24`). `--yuv422` sends 4:2:2
+  (colour at full vertical resolution: 2/3 of `--rgb24`), for clean sources with sharp coloured edges. Both are
+  full-range BT.601; the N64's RSP converts them back to RGB.
 - `--interlaced`: 640x480i, alternating fields (needs the Expansion Pak).
 - Default `320x240`: 8-bit frames with a per-frame palette.
 - `--tol 1`: lossy tile matching for noisy recordings (fewer tiles change per frame).
