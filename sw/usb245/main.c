@@ -328,7 +328,7 @@ static bool sRspBlit;   /* direct mode drawn by the RSP (16-bit tiles, 24-bit wi
 static int sNpb = 3;
 static uint8_t *sPayD;   /* PAY_BYTES(176): the largest DCT payload (L); NULL without the Pak */
 enum { P_DMA, P_READY };
-static struct { int st; uint32_t count; int field; int prof; uint32_t tag, seq, off, ncopy; uint64_t tReady; } sP[NPB];
+static struct { int st; uint32_t count; int field; int prof; uint32_t tag, seq, off, ncopy, hold; uint64_t tReady; } sP[NPB];
 /* prof: DCT profile; off: payload bytes before the index list (8, or 16 + 8 per copy); ncopy: tile copies */
 static uint32_t sCpy[NPB][2 * MAX_TILES] __attribute__((aligned(16)));   /* RSP CopyCmd: (src, dst) per copy */
 static uint32_t sSlackSeq, sSlackUs;   /* the last frame placed and its slack (written to header +0x24/+0x28) */
@@ -508,6 +508,10 @@ static int sMaxPend = NPB;   /* frames waiting for their vblank: header +0x0C fr
 static bool sCatchUp;        /* header +0x0C bit 8 (Mac phase-locked): a frame that missed its zone is placed
                               * together with the next one (one late frame costs one frame, not a chain of them) */
 static uint32_t sVblPlaced;   /* for the log: vblanks that placed a frame */
+/* Film (frame flags bits 5-7 = hold - 1): a picture stays up `hold` vblanks (24 fps: 3, 2, 3, 2 ...), so the next one
+ * has that long to come over USB + the cart bus. The next placement waits for its zone on the cadence (a late frame
+ * shortens its own hold: the cadence and the audio stay put). Holds of 1 = every vblank, as before. */
+static uint32_t sZoneN, sNextZone, sHoldZones, sLastHold = 1;
 #define PLACE_LEAD 60   /* half-lines (~1.9 ms) before vblank */
 #define FIELD_FLIP 1    /* 480i field mapping, checked by eye (0 ghosts: each field shown one field late) */
 #define FIELD_SWAP 0    /* 480i split fields: which half the VI shows per field bit; 0 checked by eye 2026-12-08 (1 = combed text) */
@@ -560,7 +564,7 @@ static int directStart(uint32_t fseq) {
     const int field = (sMode & 8) ? (flags >> 1) & 1 : 0;
     if (flags & 1) sWantKey &= (sMode & 8) ? ~(1u << field) : 0;
     ioW(ACK, fseq);
-    sP[b].count = count; sP[b].field = field; sP[b].tag = flags >> 8; sP[b].seq = fseq;
+    sP[b].count = count; sP[b].field = field; sP[b].tag = flags >> 8; sP[b].seq = fseq; sP[b].hold = ((flags >> 5) & 7) + 1;
     /* flags bit 4: tile copies (480i --dct): u32 count, u32 0, then 8 bytes each, before the index list */
     const uint32_t ncopy = ((flags & 16) && dctFused()) ? io_read(slot + 8) : 0;
     if (ncopy > MAX_TILES) return -1;
@@ -610,6 +614,7 @@ static void halfDraw(int b, const uint16_t *h, uint32_t n, int field) {
 static void directAdvance(bool zone) {
     dmaPump();   /* next piece, or the frame is complete */
     if (!zone) return;
+    if (sLastHold > 1 && (int32_t)(sNextZone - sZoneN) > 0 && (int32_t)(sNextZone - sZoneN) <= 8) { sHoldZones++; return; }   /* film hold */
     if (!sPCount) { sZoneEmpty++; return; }
     /* ONE frame per vblank: a later ready frame waits for the next one, so the spare buffers work as a jitter
      * buffer (placing two at once left the following vblank with nothing: 55-58 shown) */
@@ -684,6 +689,9 @@ static void directAdvance(bool zone) {
         sPlSync[b] = rspq_syncpoint_new(); sPlBusy[b] = true;
         rspq_flush();   /* rspq only wakes the RSP on a flush / wait */
     }
+    /* the next placement's zone: on the cadence (this frame's intended zone + hold), or from now if far off */
+    if ((int32_t)(sZoneN - sNextZone) > 8 || (int32_t)(sNextZone - sZoneN) > 8) sNextZone = sZoneN;
+    sNextZone += sP[b].hold; sLastHold = sP[b].hold;
     sPHead = (sPHead + 1) % sNpb; sPCount--;
     if (sPCount && sNeedDec[sPHead]) dctDecode(sPHead);   /* the next frame's decode, behind this blit */
     sVblPlaced++;
@@ -824,6 +832,7 @@ int main(void) {
                 const bool inVbl = line < ((vv >> 16) & 0x3FF) || line + PLACE_LEAD >= (vv & 0x3FF);
                 const int before = sPCount;
                 if (!piBusy()) joyService(sDmaB >= 0);   /* between DMA pieces: the controller doesn't wait for the frame */
+                if (inVbl && !sInVbl) sZoneN++;
                 directAdvance(inVbl && !sInVbl);
                 /* catch-up: the head was late (the next frame is ready too): place that one in this zone as well */
                 if (sCatchUp && inVbl && !sInVbl && sPCount < before && sPCount) directAdvance(true);
@@ -988,9 +997,9 @@ int main(void) {
             if (sDmaN) LOG("payload DMA: %lu frames, avg %lu us %lu KB (%lu KB/ms), max %lu us\n", (unsigned long)sDmaN,
                 (unsigned long)(sDmaUsSum / sDmaN), (unsigned long)(sDmaBytes / sDmaN / 1024),
                 (unsigned long)(sDmaUsSum ? sDmaBytes * 1000 / 1024 / sDmaUsSum : 0), (unsigned long)sDmaUsMax);
-            LOG("zones: empty %lu not-ready %lu parity %lu | DMA waited on RSP %lu | half tiles %lu\n", (unsigned long)sZoneEmpty, (unsigned long)sZoneNotReady, (unsigned long)sZoneParity, (unsigned long)sBufWait, (unsigned long)sHalfN);
+            LOG("zones: empty %lu not-ready %lu parity %lu held %lu | DMA waited on RSP %lu | half tiles %lu\n", (unsigned long)sZoneEmpty, (unsigned long)sZoneNotReady, (unsigned long)sZoneParity, (unsigned long)sHoldZones, (unsigned long)sBufWait, (unsigned long)sHalfN);
             sHalfN = 0;
-            sZoneEmpty = sZoneNotReady = sZoneParity = sBufWait = 0;
+            sZoneEmpty = sZoneNotReady = sZoneParity = sBufWait = sHoldZones = 0;
             sDmaN = 0; sDmaUsSum = 0; sDmaBytes = 0; sDmaUsMax = 0;
             shown = applied = 0; t0 = now;
         }

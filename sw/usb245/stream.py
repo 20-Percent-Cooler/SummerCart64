@@ -7,7 +7,7 @@
 Frames are letterboxed to 4:3, converted to RGBA5551 and written to SDRAM slot seq % 4, then the header (see main.c).
 The ROM's log (FPS, JOY) is printed as it arrives.
 """
-import argparse
+import math, argparse
 import re
 import struct
 import os
@@ -93,6 +93,10 @@ def main():
     ap.add_argument("--ahead", type=int, default=3, choices=(1, 2, 3),
                     help="tiles: frames the Mac may run ahead of the N64, also the N64's queue before vblank (latency "
                          "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
+    ap.add_argument("--film", type=int, default=None, choices=(0, 1),
+                    help="progressive tiles: send each source frame once with how many vblanks the N64 shows it (24 fps: "
+                         "3, 2, 3, 2 ...), so a frame has 2-3 vblanks to come over USB + the cart bus. Default: on for "
+                         "sources at 30 fps or less")
     ap.add_argument("--lock", type=float, default=None, metavar="MS",
                     help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
                          "(default 2 for progressive tiles, 5 for 480i, 8 for 480i --dct L; -1 = off)")
@@ -139,6 +143,19 @@ def main():
     if a.rgb32: a.tiles = True
     if a.tol is None: a.tol = 4 if a.rgb32 else 0
     if a.fps is None: a.fps = 59.94 if a.interlaced else 59.826
+    film = None   # --film: the source's frame rate (the N64 still runs at a.fps vblanks a second)
+    if a.film != 0 and a.tiles and not a.interlaced:
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate",
+                                "-of", "csv=p=0", a.input], capture_output=True, text=True, timeout=20).stdout.strip().split("/")
+            src_fps = float(r[0]) / float(r[1] if len(r) > 1 else 1)
+        except Exception:
+            src_fps = 0
+        if 1 <= src_fps <= (a.fps if a.film else 30.5): film = src_fps
+    if film:
+        print(f"Mac: film {film:g} fps: each frame once, held {a.fps / film:.2f} vblanks on average", flush=True)
+        # ready 20 ms before its zone on average: a frame's USB write + cart DMA varies ~5-40 ms with its size
+        if a.lock is None: a.lock = 20.0
     # 480i: 5 ms ahead of the vblank, not 2: a field that misses its slot waits two fields (its lines come round
     # every other vblank), not one. 3 ms missed 5-15 % of the fields (the Mac's encode time varies), 5 ms ~none
     # --dct L: 8 ms (its DMA cart -> RDRAM takes 5-7.6 ms a field, M's 3-4: at 5 ms 7-17 fields in 5 s missed their
@@ -165,8 +182,8 @@ def main():
     else:
         vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease,"
                f"pad={w}:{h * (2 if a.wide else 1)}:(ow-iw)/2:(oh-ih)/2" + (f",scale={w}:{h}" if a.wide and not a.interlaced else ""))
-    fps = a.fps
-    vf += f",fps={fps}"     # a constant rate: the Mac paces frames on its own clock (frame i at t0 + i / fps)
+    fps = a.fps                # the N64's vblank rate: the send schedule and the lock run on it
+    vf += f",fps={film or fps}"     # a constant rate: the Mac paces frames on its own clock (frame i at t0 + i / fps)
     ci8 = not (a.rgb16 or a.tiles)
     if ci8:   # a 256-colour palette per frame, dithered
         vf += ",split[a][b];[a]palettegen=max_colors=256:stats_mode=single:reserve_transparent=0[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3"
@@ -302,7 +319,8 @@ def main():
 
     def lock_update(slack_us):
         T = lk["per"]
-        if a.interlaced:
+        if a.interlaced or film:
+            # film: a frame waits out the one before's hold, so slack is plain wait (no wrap at a vblank)
             # 480i: the N64 places a field only at every other vblank (its own lines), behind the fields queued
             # before it. A long wait is NOT "just missed the slot before" (send earlier): the queued fields ahead
             # hold it back, so sending earlier only fills the queue (the old rule pinned the rate at its limit with
@@ -400,7 +418,7 @@ def main():
         St = np.zeros((rows, cols, TH, TW), Mi.dtype); St[ys[good], xs[good]] = Sb[good]
         return cp, St, dx, dy
 
-    def tiles_frame(v, seq, field=0, tag=0):
+    def tiles_frame(v, seq, field=0, tag=0, hold=1):
         """v: H x W uint16 (RGBA5551). Waits for the N64 (at most 3 frames ahead), returns the slot payload."""
         nonlocal mirror, tiles_sent
         # the ACK read is a USB round trip (and waits out N64 cart reads): skip it while the last one proves
@@ -541,7 +559,7 @@ def main():
             ent = np.zeros(len(o), dtype=[("t", ">u2"), ("dx", ">i2"), ("dy", ">i2"), ("z", ">u2")])
             ent["t"] = ys[o] * cols + xs[o]; ent["dx"] = dx; ent["dy"] = dy
             cs = struct.pack(">II", len(o), 0) + ent.tobytes()
-        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (16 if cs else 0) | (tag << 8)) + cs + ib + body
+        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (16 if cs else 0) | ((hold - 1) << 5) | (tag << 8)) + cs + ib + body
 
     if a.tiles:
         c.cmd("C", 1, 1)                                        # ROM_WRITE_ENABLE: the N64 writes its ACK
@@ -593,11 +611,14 @@ def main():
             fcond.notify_all()
         fi += 1
         if clock[0] is None: clock[0] = time.perf_counter()
+        # film: picture fi covers vblanks K(fi) .. K(fi + 1) - 1 (24 fps at 59.83: 3, 2, 3, 2 ...)
+        hold = (int(math.floor((fi + 1) * fps / film + 0.5)) - int(math.floor(fi * fps / film + 0.5))) if film else 1
+        hold = max(1, min(8, hold))
         if a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
             if lk["due"] is None: lk["due"] = clock[0]
-            due = lk["due"]; lk["due"] += lk["per"]
+            due = lk["due"]; lk["due"] += lk["per"] * hold
         else:
-            due = clock[0] + fi / fps
+            due = clock[0] + (math.floor(fi * fps / film + 0.5) if film else fi) / fps
         now = time.perf_counter()
         if now > due + 2 / fps and frames:      # behind: drop pictures (the next tiles delta covers them)
             dropped[0] += 1; continue
@@ -615,7 +636,7 @@ def main():
             else:
                 if a.tiles:
                     v = item.copy(); tag = take_echo(v)
-                    fr = tiles_frame(v, seq, 0, tag)
+                    fr = tiles_frame(v, seq, 0, tag, hold)
                 else:
                     fr = item
             tq = time.perf_counter(); prof["tiles"] += tq - tp; pmax["tiles"] = max(pmax["tiles"], tq - tp); tp = tq
