@@ -21,6 +21,16 @@ import numpy as np
 from sc64 import SC64
 import dct
 
+# --preset: tested option sets (values are argparse defaults, so an explicit option still overrides them)
+PRESETS = {
+    # 2026-12-10, Switch 2 BotW clip (60 fps, 16:9) on the GBS-C PRO, Motion Adaptive deinterlace, 1080p out:
+    # 47-48 fields/s, ~1 frame in 300 skipped in the busiest scenes, 0 audio underruns, ~10.7 MB/s (~1.3 GB / 2 min).
+    # Both fields of a frame are one moment, so Motion Adaptive weaves them: full 480 lines even in motion.
+    # Add --anamorphic for 16:9 sources on a full-width (16:9) output.
+    "480i24": dict(interlaced=True, yuv422=True, film_fps=23.976, scaler="lanczos",
+                   _about="480i film at 23.976 fps (3:2 pulldown), raw YUV 4:2:2 tiles, lanczos scaling"),
+}
+
 HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
 AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
 
@@ -78,7 +88,7 @@ def main():
                     help="480i --dither: the odd field uses the inverted square (default 1)")
     ap.add_argument("--interlaced", action="store_true",
                     help="640x480i (implies --wide --tiles): the source at 480 lines, sent as alternating 640x240 "
-                         "fields (frame i = field i % 2); for films / hi-res sources (a 240-line game gains nothing)")
+                         "fields (frame i = field i %% 2); for films / hi-res sources (a 240-line game gains nothing)")
     ap.add_argument("--e2e", action="store_true",
                     help="latency test: paint a small white/black box top-left into the frame after each N64 event (the N64 "
                          "logs event -> screen times as E2E); off by default")
@@ -100,6 +110,9 @@ def main():
                     help="progressive tiles: send each source frame once with how many vblanks the N64 shows it (24 fps: "
                          "3, 2, 3, 2 ...), so a frame has 2-3 vblanks to come over USB + the cart bus. Default: on for "
                          "sources at 30 fps or less")
+    ap.add_argument("--film-fps", type=float, default=None, metavar="F",
+                    help="film mode at F frames a second whatever the source's rate (e.g. 30 from a 60 fps clip: each "
+                         "frame held 2 vblanks, half the data a second)")
     ap.add_argument("--lock", type=float, default=None, metavar="MS",
                     help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
                          "(default 2 for progressive tiles, 5 for 480i, 8 for 480i --dct L; -1 = off)")
@@ -130,11 +143,23 @@ def main():
     ap.add_argument("--copy-max", type=int, default=40, help="tile copy: largest channel difference allowed")
     ap.add_argument("--copy-range", type=int, default=64, help="tile copy: motion search, pixels across")
     ap.add_argument("--copy-range-y", type=int, default=32, help="tile copy: motion search, field lines")
+    ap.add_argument("--scaler", default="bicubic", choices=("bicubic", "lanczos", "spline", "bilinear"),
+                    help="ffmpeg's scaler for the picture (lanczos / spline keep more detail when shrinking)")
+    ap.add_argument("--sharpen", type=float, default=0.0, metavar="AMOUNT",
+                    help="unsharp mask on the scaled picture (5x5 luma; ~0.5 light, 1.0 strong; 0 = off). Sharper "
+                         "edges change more tiles: watch the tiles %% and the fallbacks")
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
     ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
+    ap.add_argument("--preset", choices=sorted(PRESETS),
+                    help="a tested set of options (explicit options still win): " +
+                         "; ".join(f"{k}: {v['_about']}" for k, v in sorted(PRESETS.items())))
+    pre, _ = ap.parse_known_args()
+    if pre.preset:
+        ap.set_defaults(**{k: v for k, v in PRESETS[pre.preset].items() if not k.startswith("_")})
     a = ap.parse_args()
+    if a.preset: print(f"Mac: preset {a.preset}: {PRESETS[a.preset]['_about']}", flush=True)
     if a.interlaced: a.wide = a.tiles = True
     # 480i budgets: what the N64 decodes + draws in a field (fused, per 1200 tiles: L 19.6 ms, M 17.9, S 16.6)
     BUDGET = {"L": 880, "M": 1000, "S": 1200}
@@ -159,6 +184,7 @@ def main():
         except Exception:
             src_fps = 0
         if 1 <= src_fps <= (a.fps if a.film else 30.5): film = src_fps
+        if a.film_fps: film = a.film_fps      # resampled to this rate by ffmpeg's fps filter
     if film:
         print(f"Mac: film {film:g} fps: each frame once" + (" as its two fields" if a.interlaced else "") +
               f", held {a.fps / film:.2f} vblanks on average", flush=True)
@@ -187,11 +213,13 @@ def main():
         vf = ""
     if a.anamorphic: fill = True          # 16:9 squeezed into the full frame
     # 640x240 is a 4:3 picture with 2:1 pixels: scale to 640x480's shape, then squash the height
+    sf = f":flags={a.scaler}"
+    sharp = f",unsharp=5:5:{a.sharpen}:5:5:0" if a.sharpen > 0 else ""   # before the pad: the bars stay black
     if fill:
-        vf += f"scale={w}:{sh}"
+        vf += f"scale={w}:{sh}{sf}{sharp}"
     else:
-        vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease,"
-               f"pad={w}:{h * (2 if a.wide else 1)}:(ow-iw)/2:(oh-ih)/2" + (f",scale={w}:{h}" if a.wide and not a.interlaced else ""))
+        vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease{sf}{sharp},"
+               f"pad={w}:{h * (2 if a.wide else 1)}:(ow-iw)/2:(oh-ih)/2" + (f",scale={w}:{h}{sf}" if a.wide and not a.interlaced else ""))
     fps = a.fps                # the N64's vblank rate: the send schedule and the lock run on it
     vf += f",fps={film or fps}"     # a constant rate: the Mac paces frames on its own clock (frame i at t0 + i / fps)
     ci8 = not (a.rgb16 or a.tiles)
@@ -337,7 +365,9 @@ def main():
             # every field ~29 ms late). Sending later always works and drains the queue: steer by the plain wait.
             # The reports trail the sends by a few fields: steps are small.
             lk["sl"].append(slack_us / 1000)
-            if slack_us / 1e6 > T / 2: lk["miss"] += 1
+            # 480i: sat over half a field = it missed its parity's slot. Film: the frame is MEANT to sit ~20 ms
+            # (--lock) before its slot, so a long wait is the target, not a miss (the N64 holds the frame before)
+            if not film and slack_us / 1e6 > T / 2: lk["miss"] += 1
             err = slack_us / 1e6 - a.lock / 1000
             lk["due"] += max(-0.0005, min(0.002, 0.25 * err))
             lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.0005 * max(-0.004, min(0.004, err))))
