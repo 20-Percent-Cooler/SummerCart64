@@ -48,10 +48,13 @@
  * (ACK, stats, the USB log) at the old safe pwd 04 / pgs 07 / rls 02: the fast pulse is too short for the cart to latch
  * write data (2026-12-08: the N64 log stopped). The timing may only change with the PI idle. */
 static inline void piWait(void) { while (PI_REGS[4] & 3) {} }
+static inline bool piBusy(void) { return PI_REGS[4] & 3; }
 static inline void piFast(void) { piWait(); PI_REGS[6] = 0x02; PI_REGS[7] = 0x0F; PI_REGS[8] = 0x01; }
 static inline void piSlow(void) { piWait(); PI_REGS[6] = 0x04; PI_REGS[7] = 0x07; PI_REGS[8] = 0x02; }
 #define ioW(a, v) do { piSlow(); io_write((a), (v)); } while (0)
-#define LOG(...) do { piSlow(); debugf(__VA_ARGS__); } while (0)
+static void sdIdle(void);
+#define LOG(...) do { sdIdle(); piSlow(); debugf(__VA_ARGS__); } while (0)   /* the USB log is a cart command too:
+                                                                          * not while an SD read runs */
 #define HDR   0x12000000UL
 #define SLOT0 0x12100000UL
 #define SLOT_STEP 0x100000UL   /* 1 MiB: a 32-bit keyframe is 8 + 2400 + 1200 x 512 bytes */
@@ -68,6 +71,14 @@ static const uint32_t kDctBytes[3] = { 96, 64, 176 };   /* dct.tile_bytes: profi
 #define DCT_PROF() ((sMode & 1024) ? 2 : (sMode & 512) ? 1 : 0)   /* the stream's profile (frames can override) */
 #define WIRE_TILE() ((sMode & 256) ? kDctBytes[DCT_PROF()] : (sMode & 64) ? ((sMode & 128) ? 256u : 192u) : (sMode & 32) ? TILE_W * TILE_H * 3u : (uint32_t)TILE_BYTES)
 #define MAX_TILES ((640 / TILE_W) * (240 / TILE_H))
+/* SD card playback (sdrec.py files): a feeder on the N64 does the Mac's part (records -> slots + audio ring), and the
+ * header words come from here instead of the cart */
+static bool sSd;
+static uint32_t sSdHdr[5];   /* 'STRM', seq, mode, ahead, audio write position */
+static inline uint32_t hdrRead(uint32_t off) {
+    if (sSd) return off < 20 ? sSdHdr[off / 4] : 0;
+    return io_read(HDR + off);
+}
 #define AUD_RING 0x12010000UL
 #define AUD_SIZE 0x40000UL
 #define AUD_RATE 48000
@@ -82,7 +93,7 @@ static void audioPump(void) {
     while (audio_can_write()) {
         short *buf = audio_write_begin();
         const uint32_t bytes = (uint32_t)audio_get_buffer_length() * 4;
-        const uint32_t wr = io_read(HDR + 16);
+        const uint32_t wr = hdrRead(16);
         if (wr < sAudRd || wr - sAudRd > AUD_SIZE / 2) { sAudOn = false; }   /* restarted or far behind */
         if (!sAudOn && wr >= AUD_PREFILL) { sAudRd = wr - AUD_PREFILL; sAudOn = true; }
         if (sAudOn && wr - sAudRd >= bytes) {
@@ -221,8 +232,9 @@ static void joyKick(void) {
  * the reading came back at (the Mac turns it into controller -> Mac latency). Needs the PI: call with it idle.
  * buttonsOnly: in the middle of a frame's DMA, only a button change goes out; stick-only lines (up to 250 a second)
  * wait for the frame to finish (sent between the pieces they made frames miss their vblank). */
+static void sdKeys(uint16_t keys, uint16_t prev);
 static void joyService(bool buttonsOnly) {
-    static uint16_t lastKeys = 0xFFFF;
+    static uint16_t lastKeys = 0xFFFF, sdPrev = 0xFFFF;
     static int lastX, lastY;
     static uint64_t lastStickT;
     joyKick();
@@ -231,6 +243,8 @@ static void joyService(bool buttonsOnly) {
     enable_interrupts();
     const uint16_t keys = (uint16_t)(raw >> 16);
     const int jx = (int8_t)(raw >> 8), jy = (int8_t)raw;
+    if (keys != sdPrev) { const uint16_t p = sdPrev; sdPrev = keys; sdKeys(keys, p); }
+    if (sSd) return;   /* playing from the card: no controller lines to the Mac (the log waits for SD reads) */
     const bool stickMoved = abs(jx - lastX) >= 2 || abs(jy - lastY) >= 2;
     if (keys != lastKeys || (!buttonsOnly && stickMoved && get_ticks() - lastStickT >= TICKS_FROM_MS(4))) {
         LOG("JOY %04X %d %d %08lX %08lX\n", keys, jx, jy, (unsigned long)(uint32_t)jt, (unsigned long)(uint32_t)get_ticks());
@@ -243,6 +257,198 @@ static uint32_t sWantKey = 3;   /* fields that need a keyframe (bit 0 / bit 1); 
 static uint32_t sApplied;
 static bool sDirty;   /* tiles: the master has frames not shown yet */
 static bool sInVbl;   /* direct mode: the beam was in vblank at the last check */
+
+/* ---- SD card playback ----------------------------------------------------------------------------------------------
+ * sdrec.py files (stream.py --record): sector 0 header, records (slot payload padded to a sector, then its audio in
+ * whole sectors), the index at the end (u32 payload bytes, u32 audio bytes per record). The SummerCart64 reads the card
+ * straight into its SDRAM ('I' sector, 's' read: SD -> cart, no RDRAM): payloads into slot seq % 4, audio into the ring,
+ * at most 3 records ahead of the frame being applied (the Mac's rule). Then the pipeline runs as for the Mac's stream.
+ * The file may be fragmented: its clusters are mapped once (FatFs) into runs of card sectors. Loops at the end. */
+#include <fatfs/ff.h>
+#define SC_STATUS 0x1FFF0000UL
+#define SC_DATA0  0x1FFF0004UL
+#define SC_DATA1  0x1FFF0008UL
+#define SC_BUSY   0x80000000UL
+#define SC_ERR    0x40000000UL
+#define SD_INDEX  0x12800000UL   /* the file's index in cart SDRAM (8 bytes a record; the deployer's buffer at 0x13FE0000) */
+#define SD_EXT_MAX 4096
+#define SD_FILES  8
+static struct { uint32_t fsec, lba, n; } sSdExt[SD_EXT_MAX];   /* file sector fsec.. = card sector lba.., n sectors */
+static int sSdNExt, sSdExtCur;
+static FIL sSdFil;
+static uint32_t sSdRecs, sSdFirst;   /* records; the first record's file sector */
+static uint32_t sSdRec, sSdSec;      /* the next record to load (0-based) and its file sector */
+static uint32_t sSdLoaded, sSdAwr;   /* seq of the last record in the cart; audio bytes loaded */
+static bool sSdBusy;                 /* an 's' read is running */
+static int sSdErr;
+static struct { uint32_t fsec, n, pi; } sSdQ[4];   /* the record's reads not done yet */
+static int sSdQn, sSdQi;
+static uint32_t sSdPart;             /* sectors of the read running */
+static uint32_t sSdPendSeq, sSdPendAwr;
+static uint64_t sSdPollT, sSdT0;
+static uint32_t sSdSectors, sSdWaitSlot, sSdUs, sSdUsMax;   /* for the log */
+static uint64_t sSdStart;
+static char sSdName[SD_FILES][64];
+static int sSdN, sSdSel = 0;
+static bool sSdCard;
+static bool sForceIdle;              /* back to the waiting screen now (playback stopped) */
+static bool sWaiting;                /* the waiting screen is up */
+static const char *sWaitMsg = "waiting for frames from the Mac";
+
+static uint32_t sdFind(uint32_t fsec) {   /* -> run index containing file sector fsec, or -1 */
+    if (sSdExtCur >= sSdNExt || fsec < sSdExt[sSdExtCur].fsec) sSdExtCur = 0;
+    while (sSdExtCur < sSdNExt && fsec >= sSdExt[sSdExtCur].fsec + sSdExt[sSdExtCur].n) sSdExtCur++;
+    return sSdExtCur < sSdNExt ? (uint32_t)sSdExtCur : ~0u;
+}
+/* start reading up to n file sectors at fsec into the cart at pi; -> sectors started (stops at a run's end), 0 = error */
+static uint32_t sdStart(uint32_t fsec, uint32_t n, uint32_t pi) {
+    const uint32_t e = sdFind(fsec);
+    if (e == ~0u) return 0;
+    const uint32_t left = sSdExt[e].fsec + sSdExt[e].n - fsec, m = n < left ? n : left;
+    piSlow();
+    io_write(SC_DATA0, sSdExt[e].lba + (fsec - sSdExt[e].fsec)); io_write(SC_DATA1, 0); io_write(SC_STATUS, 'I');
+    uint32_t st; while ((st = io_read(SC_STATUS)) & SC_BUSY) {}
+    if (st & SC_ERR) return 0;
+    io_write(SC_DATA0, pi); io_write(SC_DATA1, m); io_write(SC_STATUS, 's');
+    sSdBusy = true; sSdPart = m; sSdStart = get_ticks();
+    return m;
+}
+/* wait for the read running (keeps sSdBusy: sdPump finishes it) */
+static void sdIdle(void) {
+    if (!sSdBusy) return;
+    piWait(); piSlow();
+    while (io_read(SC_STATUS) & SC_BUSY) {}
+}
+static int sdReadSync(uint32_t fsec, uint32_t n, uint32_t pi) {
+    while (n) {
+        const uint32_t m = sdStart(fsec, n, pi);
+        if (!m) return -1;
+        while (io_read(SC_STATUS) & SC_BUSY) {}
+        sSdBusy = false;
+        if (io_read(SC_STATUS) & SC_ERR) return -1;
+        fsec += m; n -= m; pi += m * 512;
+    }
+    return 0;
+}
+static void sdNextPart(void) {
+    while (sSdQi < sSdQn && !sSdQ[sSdQi].n) sSdQi++;
+    if (sSdQi >= sSdQn) return;
+    if (!sdStart(sSdQ[sSdQi].fsec, sSdQ[sSdQi].n, sSdQ[sSdQi].pi)) sSdErr = 2;
+}
+/* The feeder: call often, with the PI idle. Finishes a read, starts the next piece, publishes a loaded record (its seq
+ * and audio position, as the Mac's header write), queues the next record when its slot is free. */
+static void sdPump(void) {
+    if (!sSd || sSdErr || piBusy()) return;
+    if (sSdBusy) {
+        const uint64_t now = get_ticks();
+        if (now - sSdPollT < TICKS_FROM_US(40)) return;   /* status polls cost a cart read each */
+        sSdPollT = now;
+        piSlow();
+        const uint32_t st = io_read(SC_STATUS);
+        if (st & SC_BUSY) return;
+        sSdBusy = false;
+        { const uint32_t us = TICKS_TO_US(get_ticks() - sSdStart); sSdUs += us; if (us > sSdUsMax) sSdUsMax = us; }
+        if (st & SC_ERR) { sSdErr = 1; return; }
+        sSdSectors += sSdPart;
+        sSdQ[sSdQi].fsec += sSdPart; sSdQ[sSdQi].n -= sSdPart; sSdQ[sSdQi].pi += sSdPart * 512;
+        sdNextPart();
+        if (sSdBusy || sSdErr) return;
+    }
+    if (sSdPendSeq) {   /* all of it in: the header write */
+        sSdHdr[4] = sSdPendAwr; sSdHdr[1] = sSdPendSeq; sSdLoaded = sSdPendSeq; sSdPendSeq = 0;
+    }
+    if (sSdLoaded + 1 > sApplied + 3) { sSdWaitSlot++; return; }   /* slot (seq % 4) may still be read */
+    piSlow();
+    const uint32_t pay = io_read(SD_INDEX + sSdRec * 8), aud = io_read(SD_INDEX + sSdRec * 8 + 4);
+    if (sAudOn && sSdAwr + aud - sAudRd > AUD_SIZE) return;     /* the ring is full (never, 3 records ahead) */
+    const uint32_t seq = sSdLoaded + 1, psec = (pay + 511) / 512;
+    const uint32_t off = sSdAwr % AUD_SIZE, first = aud < AUD_SIZE - off ? aud : AUD_SIZE - off;
+    sSdQn = 0; sSdQi = 0;
+    sSdQ[sSdQn].fsec = sSdSec; sSdQ[sSdQn].n = psec; sSdQ[sSdQn++].pi = SLOT0 + (seq % SLOTS) * SLOT_STEP;
+    sSdQ[sSdQn].fsec = sSdSec + psec; sSdQ[sSdQn].n = first / 512; sSdQ[sSdQn++].pi = AUD_RING + off;
+    sSdQ[sSdQn].fsec = sSdSec + psec + first / 512; sSdQ[sSdQn].n = (aud - first) / 512; sSdQ[sSdQn++].pi = AUD_RING;
+    sSdSec += psec + aud / 512;
+    if (++sSdRec >= sSdRecs) { sSdRec = 0; sSdSec = sSdFirst; }   /* loop */
+    sSdAwr += aud;
+    sSdPendSeq = seq; sSdPendAwr = sSdAwr;
+    sdNextPart();
+}
+static void sdStop(void) {
+    if (!sSd) return;
+    sdIdle(); sSdBusy = false;
+    sSd = false;
+    f_close(&sSdFil);
+    sForceIdle = true;
+}
+
+/* the waiting screen's list: *.n64s in the card's root */
+static void sdScan(void) {
+    sSdCard = debug_init_sdfs("sd:/", -1);
+    if (!sSdCard) return;
+    DIR dir; FILINFO fi;
+    if (f_opendir(&dir, "/") != FR_OK) return;
+    while (sSdN < SD_FILES && f_readdir(&dir, &fi) == FR_OK && fi.fname[0]) {
+        const size_t l = strlen(fi.fname);
+        if ((fi.fattrib & AM_DIR) || l < 6 || l >= sizeof sSdName[0] || strcasecmp(fi.fname + l - 5, ".n64s")) continue;
+        strcpy(sSdName[sSdN++], fi.fname);
+    }
+    f_closedir(&dir);
+}
+static void waitScreen(const char *msg);
+
+/* open file i and start feeding; false (and a message) if it can't play */
+static bool sdOpen(int i) {
+    char path[80];
+    snprintf(path, sizeof path, "/%s", sSdName[i]);
+    waitScreen("SD: opening ...");
+    uint8_t h[512] __attribute__((aligned(8)));
+    UINT got;
+    if (f_open(&sSdFil, path, FA_READ) != FR_OK) { waitScreen("SD: can't open the file"); return false; }
+    if (f_read(&sSdFil, h, 512, &got) != FR_OK || got != 512 || memcmp(h, "N64STRM1", 8)) {
+        f_close(&sSdFil); waitScreen("SD: not an sdrec.py file"); return false;
+    }
+    uint32_t w[11]; memcpy(w, h + 8, sizeof w);   /* big-endian, as the N64 */
+    const uint32_t ver = w[0], mode = w[1], ahead = w[2], recs = w[3], idxSec = w[4], idxN = w[5], first = w[6];
+    if (ver != 1 || !recs || idxN * 512 < recs * 8 || recs * 8 > 0x13FE0000UL - SD_INDEX) {
+        f_close(&sSdFil); waitScreen("SD: bad header"); return false;
+    }
+    /* the clusters -> runs of card sectors (seeking to each cluster's last byte puts that cluster in fil.clust) */
+    FATFS *fs = sSdFil.obj.fs;
+    const uint32_t bcs = (uint32_t)fs->csize * 512;
+    const uint64_t size = f_size(&sSdFil);
+    sSdNExt = 0;
+    for (uint64_t pos = 0; pos < size; pos += bcs) {
+        const uint64_t to = pos + bcs < size ? pos + bcs : size;
+        if (f_lseek(&sSdFil, to) != FR_OK || sSdFil.clust < 2) { f_close(&sSdFil); waitScreen("SD: cluster map failed"); return false; }
+        const uint32_t lba = (uint32_t)(fs->database + (LBA_t)fs->csize * (sSdFil.clust - 2)), fsec = (uint32_t)(pos / 512);
+        if (sSdNExt && sSdExt[sSdNExt - 1].lba + sSdExt[sSdNExt - 1].n == lba) sSdExt[sSdNExt - 1].n += fs->csize;
+        else if (sSdNExt < SD_EXT_MAX) { sSdExt[sSdNExt].fsec = fsec; sSdExt[sSdNExt].lba = lba; sSdExt[sSdNExt++].n = fs->csize; }
+        else { f_close(&sSdFil); waitScreen("SD: file too fragmented"); return false; }
+    }
+    sSdExtCur = 0;
+    if (sdReadSync(idxSec, idxN, SD_INDEX)) { f_close(&sSdFil); waitScreen("SD: index read failed"); return false; }
+    LOG("SD play %s: %lu records, mode 0x%lx, %d runs\n", sSdName[i], (unsigned long)recs, (unsigned long)mode, sSdNExt);
+    sSdRecs = recs; sSdFirst = first; sSdRec = 0; sSdSec = first;
+    sSdLoaded = 0; sSdAwr = 0; sSdPendSeq = 0; sSdErr = 0; sSdBusy = false; sSdQn = sSdQi = 0;
+    sSdHdr[0] = MAGIC; sSdHdr[1] = 0; sSdHdr[2] = mode; sSdHdr[3] = ahead; sSdHdr[4] = 0;
+    sApplied = 0; sWantKey = 3; sAudOn = false;
+    sSdT0 = get_ticks();
+    sSd = true;
+    return true;
+}
+
+/* controller keys (N64 order: A B Z Start Up Down Left Right in the high byte): the SD list on the waiting screen,
+ * Start = play / stop */
+static void sdKeys(uint16_t keys, uint16_t prev) {
+    const uint16_t down = keys & ~prev;
+    if (keys == 0xFFFF) return;   /* no controller */
+    if (sSd) { if (down & 0x1000) sdStop(); return; }
+    if (!sWaiting || !sSdN) return;   /* only on the waiting screen */
+    if (io_read(HDR + 0x34) == 0x4A4F5942UL) return;   /* 'JOYB': joybridge.py has the controller (for an emulator) */
+    if (down & 0x0800) { sSdSel = (sSdSel + sSdN - 1) % sSdN; waitScreen(sWaitMsg); }
+    if (down & 0x0400) { sSdSel = (sSdSel + 1) % sSdN; waitScreen(sWaitMsg); }
+    if (down & 0x1000) sdOpen(sSdSel);
+}
 
 /* Pixels copied unchanged: copy mode for 16-bit; the RDP's copy mode can't do 32-bit, so 1-cycle mode there with the
  * texture straight through the combiner, point sampling and no dither (exact 8-bit channels) */
@@ -517,7 +723,6 @@ static uint32_t sZoneN, sNextZone, sHoldZones, sLastHold = 1;
 #define FIELD_SWAP 0    /* 480i split fields: which half the VI shows per field bit; 0 checked by eye 2026-12-08 (1 = combed text) */
 #define VI_CURRENT (*(volatile uint32_t *)0xA4400010)
 #define VI_V_VIDEO (*(volatile uint32_t *)0xA4400028)
-static inline bool piBusy(void) { return PI_REGS[4] & 3; }
 
 /* A frame's tiles come over in 16 KB pieces (~1 ms each at 16.4 MB/s), not one transfer: a big frame kept the PI
  * busy up to ~17 ms, and the controller line to the Mac (over the PI too) waited behind it. One frame at a time. */
@@ -790,10 +995,22 @@ static void setMode(int mode) {
 }
 
 static void waitScreen(const char *msg) {
+    sWaitMsg = msg; sWaiting = true;
     surface_t *d = display_get();
     graphics_fill_screen(d, 0);
     graphics_draw_text(d, 16, 16, "SC64 stream");
     graphics_draw_text(d, 16, 32, msg);
+    if (sSdN) {
+        graphics_draw_text(d, 16, 64, "or from the SD card: Up/Down,");
+        graphics_draw_text(d, 16, 74, "Start plays, Start again stops");
+        for (int i = 0; i < sSdN; i++) {
+            char line[72];
+            snprintf(line, sizeof line, "%c %.36s", i == sSdSel ? '>' : ' ', sSdName[i]);
+            graphics_draw_text(d, 16, 92 + 10 * i, line);
+        }
+    } else if (sSdCard) {
+        graphics_draw_text(d, 16, 64, "SD card: no .n64s files in its root");
+    }
     display_show(d);
 }
 
@@ -811,6 +1028,7 @@ int main(void) {
     }
     LOG("AUD buffer %d samples\n", audio_get_buffer_length());
     PI_REGS[5] = 0x10; piSlow();   /* lat 0x10 always; piFast() before each DMA read (~22.5 MB/s, PI prefetch gateware) */
+    sdScan();
     setMode(0);
     waitScreen("waiting for frames from the Mac");
 
@@ -841,8 +1059,10 @@ int main(void) {
                 sInVbl = inVbl;
                 {   /* 50 us between checks, but the next DMA piece starts the moment the last one ends */
                     const uint64_t w = get_ticks() + TICKS_FROM_US(50);
-                    while (get_ticks() < w)
+                    while (get_ticks() < w) {
                         if (sDmaB >= 0 && !piBusy()) { joyService(true); dmaPump(); }
+                        sdPump();
+                    }
                 }
             } while (get_ticks() < until || piBusy() || sDmaB >= 0);   /* a frame's pieces back to back */
         } else {
@@ -850,12 +1070,16 @@ int main(void) {
         }
         /* watchdog: no new frame for 3 s (the Mac's streamer died or restarts) -> fresh display + audio state and
          * the waiting screen; the next frame brings the stream back */
-        if (!idle && get_ticks() - lastFrame > TICKS_FROM_MS(3000)) {
-            LOG("WATCHDOG no frames for 3 s\n");
+        if (sSd && sSdErr) { LOG("SD read error %d\n", sSdErr); sdStop(); }
+        if (sForceIdle || (!idle && get_ticks() - lastFrame > TICKS_FROM_MS(3000))) {
+            if (!sForceIdle) LOG("WATCHDOG no frames for 3 s\n");
             rspq_wait();
             display_close(); sMode = -1;
             setMode(0);
-            waitScreen("stream stopped - waiting for the Mac");
+            waitScreen(sForceIdle ? (sSdErr ? "SD: read error - waiting for the Mac" : "SD playback stopped - waiting for the Mac")
+                                  : "stream stopped - waiting for the Mac");
+            sForceIdle = false;
+            last = hdrRead(4); sApplied = last;   /* the cart's header may still hold an old stream: not that one */
             sAudOn = false;
             sWantKey = 3; sDirty = false;
             idle = true;
@@ -885,26 +1109,28 @@ int main(void) {
                 shown++;
             }
         }
-        if (io_read(HDR) != MAGIC) continue;
+        if (hdrRead(0) != MAGIC) continue;
         {   /* phase lock: the slack first, then its seq (a reader that sees the new seq has the new slack) */
             static uint32_t lastSlackSeq;
-            if (sSlackSeq != lastSlackSeq) {
+            if (sSlackSeq != lastSlackSeq && !sSd) {
                 ioW(HDR + 0x28, sSlackUs); ioW(HDR + 0x24, sSlackSeq); lastSlackSeq = sSlackSeq;
             }
         }
         {   /* latency probe: the Mac writes a counter at +0x30, the answer goes back like the JOY lines */
             static uint32_t lastPing;
-            const uint32_t ping = io_read(HDR + 0x30);
+            const uint32_t ping = hdrRead(0x30);
             /* with the tick it was seen at: the Mac lines the two clocks up from the quickest round trips */
             if (ping != lastPing) { LOG("PONG %lu %08lX\n", (unsigned long)ping, (unsigned long)(uint32_t)get_ticks()); lastPing = ping; }
         }
+        sdPump();
         audioPump();
-        const uint32_t seq = io_read(HDR + 4);
+        if (sSd && sSdHdr[1] == 0) last = 0;   /* SD playback just started: its seq counts from 1 */
+        const uint32_t seq = hdrRead(4);
         if (seq == last) goto stats;
-        lastFrame = get_ticks(); idle = false;
-        const int mode = io_read(HDR + 8) & 0xFFF;   /* bit 11: VI de-dither (16-bit, 640 wide) */
+        lastFrame = get_ticks(); idle = false; sWaiting = false;
+        const int mode = hdrRead(8) & 0xFFF;   /* bit 11: VI de-dither (16-bit, 640 wide) */
         {
-            const uint32_t ah = io_read(HDR + 12), n = ah & 0xFF;
+            const uint32_t ah = hdrRead(12), n = ah & 0xFF;
             sMaxPend = (n >= 1 && n <= 3) ? (int)n : 3;   /* <= 3 (the Mac's --ahead): the 4th DCT buffer is for the RSP */
             sCatchUp = ah & 0x100;
         }
@@ -924,9 +1150,11 @@ int main(void) {
         /* tiles: read + place the changed tiles first (no framebuffer needed), then wait for a framebuffer */
         if ((mode & 4) && sFb) {   /* direct: one frame in flight at a time; the rest on later passes */
             if (seq - sApplied > SLOTS || sApplied > seq) sWantKey = 3;
-            const uint32_t s2 = sWantKey ? seq : sApplied + 1;
+            /* the card: every record in order (no one to ask for a keyframe; the file starts with them) */
+            const uint32_t s2 = (sWantKey && !sSd) ? seq : sApplied + 1;
             const int r = directStart(s2);
             if (r > 0) { applied += s2 - sApplied; sApplied = s2; }
+            else if (r < 0 && sSd) sApplied = s2;   /* a delta before its keyframe: skipped */
             else if (r < 0) ioW(ACK, sApplied | 0x80000000UL);
             if (sApplied == seq || r < 0) last = seq;   /* r < 0: wait for the keyframe the ACK asks for */
             goto stats;
@@ -977,7 +1205,7 @@ int main(void) {
         const uint64_t now = get_ticks();
         static uint64_t sEvGap;
         if (!sEvGap) sEvGap = TICKS_FROM_MS(500);
-        if (sFb && now - sEvT > sEvGap) {   /* next test event (an unanswered one just expires) */
+        if (sFb && !sSd && now - sEvT > sEvGap) {   /* next test event (an unanswered one just expires) */
             /* 500 ms + 0-16.7 ms random: a whole number of frames would hit the same point of the frame every time
              * once the Mac is phase-locked, and never sample the wait for the Mac's next frame */
             sEvGap = TICKS_FROM_MS(500) + (uint64_t)(rand() % 16700) * TICKS_PER_SECOND / 1000000;
@@ -985,7 +1213,14 @@ int main(void) {
             sEvT = now; sEvPending = sEvN;
             LOG("EV %lu\n", (unsigned long)sEvN);
         }
-        if (now - t0 >= 5ULL * TICKS_PER_SECOND) {   /* log rarely: unread USB log output can wedge the SC64 */
+        if (now - t0 >= 5ULL * TICKS_PER_SECOND && !sSdBusy) {   /* (the log waits out an SD read: between them) */
+            if (sSd) {
+                const uint32_t ms = (uint32_t)TICKS_TO_MS(now - t0);
+                LOG("SD rec %lu of %lu, %lu KB/s, read busy %lu %% (max %lu us), waits for a slot %lu\n", (unsigned long)sSdRec,
+                    (unsigned long)sSdRecs, (unsigned long)(sSdSectors / 2 * 1000 / (ms ? ms : 1)), (unsigned long)(sSdUs / 10 / (ms ? ms : 1)),
+                    (unsigned long)sSdUsMax, (unsigned long)sSdWaitSlot);
+                sSdSectors = sSdUs = sSdUsMax = sSdWaitSlot = 0;
+            }   /* log rarely: unread USB log output can wedge the SC64 */
             if (sFb) { shown = sVblPlaced; sVblPlaced = 0; }
             if (sE2EN) {
                 LOG("E2E %lu events: event -> frame on screen ms avg %.1f min %.1f max %.1f\n", (unsigned long)sE2EN,

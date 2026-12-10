@@ -20,10 +20,11 @@ Protocol (sw/deployer/src/sc64/mod.rs): 'i' [arg, op] op 0 deinit / 1 init / 2 s
 address, sector count] + 4-byte sector = SD <-> cart SDRAM buffer, then 'm' / 'M' memory read / write.
 --image FILE runs everything on a raw disk image instead of the cart (for testing).
 """
-import argparse, os, struct, sys, time
+import argparse, io, os, struct, sys, time
 
 BUF = 0x03FE0000        # the deployer's SD buffer in cart SDRAM (128 KiB)
 BUF_SECTORS = 256
+CHUNK = 4 << 20         # files go to / come from the card in pieces of this size (never whole: GB recordings)
 RESULTS = ["OK", "no card in slot", "not initialized", "invalid argument", "invalid address", "invalid operation"]
 
 
@@ -70,13 +71,13 @@ class SD:
         self.inited = True
 
     def read(self, sector, count):
-        out = b""
+        out = []
         while count:
             n = min(count, BUF_SECTORS)
             self._check(self._raw("s", BUF, n, struct.pack(">I", sector)), f"read sector {sector}")
-            out += self.c.read(BUF, n * 512)
+            out.append(self.c.read(BUF, n * 512))
             sector += n; count -= n
-        return out
+        return b"".join(out)
 
     def write(self, sector, data):
         assert len(data) % 512 == 0
@@ -273,14 +274,32 @@ class FS:
         self.sd.write(self.part + self.fsinfo, bytes(fi))
 
     def write_data(self, clusters, data):
-        """data into the clusters (zero-padded to whole clusters), contiguous runs in one transfer each."""
-        pad = data + bytes(len(clusters) * self.cbytes - len(data))
+        """data (bytes or a file object) into the clusters, zero-padded to whole clusters; read and written CHUNK at a
+        time, so a GB file never sits in memory."""
+        src = io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
         i = 0
         while i < len(clusters):
             j = i
             while j + 1 < len(clusters) and clusters[j + 1] == clusters[j] + 1: j += 1
-            self.sd.write(self.csec(clusters[i]), pad[i * self.cbytes:(j + 1) * self.cbytes])
+            sec, left = self.csec(clusters[i]), (j + 1 - i) * self.cbytes
+            while left:
+                n = min(left, CHUNK)
+                d = src.read(n)
+                self.sd.write(sec, d + bytes(n - len(d)))
+                sec += n // 512; left -= n
             i = j + 1
+
+    def same(self, ent, f):
+        """The file on the card equals file object f (compared CHUNK at a time)."""
+        f.seek(0)
+        left = ent["size"]
+        for s, n in self.file_sectors(ent):
+            for o in range(0, n, CHUNK // 512):
+                k = min(CHUNK // 512, n - o)
+                card = self.sd.read(s + o, k)[:min(k * 512, left)]
+                if card != f.read(len(card)): return False
+                left -= len(card)
+        return left == 0 and f.read(1) == b""
 
     # ---- directories ----
     def _dirclusters(self, d):
@@ -492,23 +511,25 @@ class FS:
         s[off + 18:off + 20] = struct.pack("<H", dt)
         self.sd.write(sec, bytes(s))
 
-    def put(self, path, data):
+    def put(self, path, data, size=None):
+        """data: bytes, or a file object of `size` bytes"""
         self._need_fat32()
+        if size is None: size = len(data)
         ent, d, name = self.lookup(path)
         if ent and ent["dir"]: raise SDError("is a directory")
         if not ent and not self._valid_name(name): raise SDError(f"invalid FAT name: {name!r}")
-        n = -(-len(data) // self.cbytes)
+        n = -(-size // self.cbytes)
         new = self.allocate(n)
         self.write_data(new, data)                       # 1. data
         self.link(new); self.flushfat()                  # 2. chain in every FAT
         first = new[0] if new else 0
         if ent:                                          # 3. switch the entry, 4. free the old chain
             old = self.chain(ent["first"])
-            self._set_entry(d, ent, first, len(data))
+            self._set_entry(d, ent, first, size)
             self.free_chain(old); self.flushfat()
             self.update_fsinfo(len(old) - n)
             return "replaced", len(old), n
-        self._add_entry(d, name, 0x20, first, len(data))
+        self._add_entry(d, name, 0x20, first, size)
         self.update_fsinfo(-n)
         return "created", 0, n
 
@@ -586,14 +607,18 @@ def main():
             open(a.b, "wb").write(data)
             print(f"read {len(data)} bytes -> {a.b}")
         elif a.cmd == "put":
-            data = open(a.a, "rb").read()
+            size = os.path.getsize(a.a)
             ent, d, name = fs.lookup(a.b)
-            what = f"replace ({ent['size']} -> {len(data)} bytes)" if ent else f"create ({len(data)} bytes)"
+            what = f"replace ({ent['size']} -> {size} bytes)" if ent else f"create ({size} bytes)"
             if not a.yes: print(f"dry run: would {what} {a.b}; add --yes"); return
-            r = fs.put(a.b, data)
-            ent2, _, _ = fs.lookup(a.b)
-            ok = fs.readfile(ent2) == data
-            print(f"{r[0]} {a.b}: {len(data)} bytes, {r[2]} cluster(s) (freed {r[1]}); read back",
+            t0 = time.time()
+            with open(a.a, "rb") as f:
+                r = fs.put(a.b, f, size)
+                t1 = time.time()
+                ent2, _, _ = fs.lookup(a.b)
+                ok = fs.same(ent2, f)
+            print(f"{r[0]} {a.b}: {size} bytes, {r[2]} cluster(s) (freed {r[1]}), "
+                  f"{len(fs.file_sectors(ent2))} run(s), written at {size / max(t1 - t0, 1e-6) / 1e6:.1f} MB/s; read back",
                   "MATCHES" if ok else "DIFFERS (!)")
             if not ok: sys.exit(1)
         elif a.cmd == "rm":

@@ -151,6 +151,13 @@ def main():
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
+    ap.add_argument("--record", metavar="FILE",
+                    help="write the stream to FILE for SD card playback (sdrec.py) instead of sending it: no N64 "
+                         "needed, runs as fast as the encoder")
+    ap.add_argument("--record-secs", type=float, default=0, help="--record: stop after this many seconds (0: the input's end)")
+    ap.add_argument("--audio-lead", type=float, default=100,
+                    help="--record: ms of audio each record carries ahead of its picture (the N64 queues 150 ms of "
+                         "audio before playing; the card player runs ~3 fields ahead)")
     ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
     ap.add_argument("--preset", choices=sorted(PRESETS),
                     help="a tested set of options (explicit options still win): " +
@@ -254,7 +261,14 @@ def main():
             if not d: break
             with lock: audio.extend(d)
     threading.Thread(target=audio_reader, daemon=True).start()
-    c = SC64(a.port)
+    if a.record:
+        from sdrec import Recorder
+        if not a.tiles: ap.error("--record needs a tiles mode (--interlaced, --rgb32, --yuv ...)")
+        if a.loop and not a.record_secs: ap.error("--record --loop needs --record-secs")
+        c = Recorder(a.record, HDR, SLOT0, STEP, SLOTS, AUD_RING, AUD_SIZE, a.fps, film)
+    else:
+        c = SC64(a.port)
+    rec_due = [0]   # --record: audio bytes due with the next record (by its vblanks, not the Mac's clock)
     c.write(HDR + 0x10, struct.pack(">I", 0))
     awr = 0
 
@@ -265,8 +279,15 @@ def main():
         out with the frame header, after them)."""
         nonlocal awr
         due = int((time.perf_counter() - clock[0]) * 48000 * 4) if clock[0] is not None else 0
+        if a.record:    # whole sectors (the card reads them straight into the ring); wait for ffmpeg's audio
+            due = rec_due[0]
+            t_end = time.perf_counter() + 2
+            while time.perf_counter() < t_end:
+                with lock:
+                    if len(audio) >= due - awr: break
+                time.sleep(0.002)
         with lock:
-            n = min(len(audio), max(0, due - awr)) & ~7
+            n = min(len(audio), max(0, due - awr)) & (~511 if a.record else ~7)
             d = bytes(audio[:n]); del audio[:n]
         out = []
         while d:
@@ -668,13 +689,17 @@ def main():
             hold = max(1, min(8, hold))
         else:
             hold = 1; vb = fi
-        if a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
+        if a.record:
+            if a.record_secs and vb / fps >= a.record_secs: break
+            rec_due[0] = int(((vb + hold) / fps + a.audio_lead / 1000) * 48000 * 4)
+            due = time.perf_counter()
+        elif a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
             if lk["due"] is None: lk["due"] = clock[0]
             due = lk["due"]; lk["due"] += lk["per"] * hold
         else:
             due = clock[0] + vb / fps
         now = time.perf_counter()
-        if now > due + 2 / fps and frames:      # behind: drop pictures (the next tiles delta covers them)
+        if not a.record and now > due + 2 / fps and frames:      # behind: drop pictures (the next tiles delta covers them)
             dropped[0] += 1; continue
         # 480i: the fields sent must alternate (the N64 draws each just before the VI scans its lines; one out of
         # order makes it hold a field: a jump). After a drop or skip, the next picture of the wrong parity goes too.
@@ -697,7 +722,7 @@ def main():
             # encoded first, then the wait: the idle time before the send absorbs encode spikes (Python pauses up to
             # ~12 ms with L); only the USB write is between the send time and the N64's zone
             now = time.perf_counter()
-            if fr is not None and now < due:   # macOS oversleeps by up to ~1 ms: sleep to 1 ms before, spin the rest
+            if fr is not None and now < due and not a.record:   # macOS oversleeps by up to ~1 ms: sleep to 1 ms before, spin the rest
                 if due - now > 0.0012: time.sleep(due - now - 0.001)
                 while time.perf_counter() < due: pass
             tq = time.perf_counter(); prof["wait"] += tq - tp; tp = tq
@@ -759,6 +784,10 @@ def main():
             for k in prof: prof[k] = 0.0
             tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0; half_n[0] = 0
             n, t0 = 0, time.time()
+    if a.record:
+        ff.kill()
+        nrec, nbytes = c.finish()
+        print(f"Mac: recorded {nrec} records, {nbytes / 1e6:.1f} MB -> {a.record} (sdrec.py check {a.record})", flush=True)
 
 
 if __name__ == "__main__":

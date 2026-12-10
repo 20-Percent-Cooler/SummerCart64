@@ -131,11 +131,48 @@ class UsbPort:
         return out
 
 
+class TcpPort:
+    """The ares emulator's SummerCart64 (ARES_SC64=1): the same USB protocol over a local TCP socket.
+    port "tcp" (127.0.0.1:9064) or "tcp:PORT". No reset lines: reset() is a no-op."""
+    sync245 = True
+
+    def __init__(self, port=9064, timeout=2.0):
+        import socket
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.settimeout(timeout)
+        self.is_open = True
+
+    def inband_reset(self): pass
+
+    def write(self, data):
+        self.sock.sendall(data)
+
+    def read(self, n):
+        import socket
+        out = b""
+        while len(out) < n:
+            try:
+                d = self.sock.recv(n - len(out))
+            except socket.timeout:
+                break
+            if not d:
+                self.is_open = False; break
+            out += d
+        return out
+
+    def close(self):
+        self.is_open = False
+        self.sock.close()
+
+
 class SC64:
     def __init__(self, port=None):
         # default: the macOS serial driver (11 MB/s). "usb": libusb straight to the FT232H (UsbPort).
         # sc64deployer's libftdi backend can leave the serial driver dead until the SC64 is replugged.
-        if port in ("usb", "ftdi"):
+        if port and port.startswith("tcp"):    # the ares emulator (tcp or tcp:PORT)
+            self.s = TcpPort(int(port[4:]) if port[4:] else 9064)
+        elif port in ("usb", "ftdi"):
             self.s = UsbPort()
         elif port == "usb245":              # EEPROM in 245 FIFO mode + the FIFO gateware
             self.s = UsbPort(sync245=True)
