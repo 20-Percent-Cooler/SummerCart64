@@ -442,7 +442,7 @@ module n64_pi (
     end
 
 
-    // usb-overlap: the arbiter may give USB one SDRAM access while a PI read's prefetch FIFO is full (no N64 request
+    // usb-overlap / sd-overlap: the arbiter may give USB (or the SD card's DMA) one SDRAM access while a PI read's prefetch FIFO is full (no N64 request
     // pending, nothing to write); combinational so it drops the moment the N64 takes a word
     always_comb begin
         n64_scb.pi_usb_ok = (read_port == PORT_MEM) && read_enabled && read_fifo_full && write_fifo_empty && !mem_bus.request;

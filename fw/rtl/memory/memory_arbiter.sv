@@ -42,7 +42,10 @@ module memory_arbiter (
     // gets the next access by priority and the FIFO refills before USB gets another), so USB and the N64's cart
     // reads overlap instead of taking turns. Never during PI writes.
     assign usb_dma_sdram_request = (!n64_scb.pi_sdram_active || n64_scb.pi_usb_ok) && usb_dma_bus.request && !usb_dma_bus.address[26];
-    assign sd_dma_sdram_request = !n64_scb.pi_sdram_active && sd_dma_bus.request && !sd_dma_bus.address[26];
+    // sd-overlap: the SD card's DMA gets the same window (pi_usb_ok: a PI read whose prefetch FIFO is full), so an SD
+    // read into SDRAM and the N64's cart reads overlap instead of taking turns (2026-12-10 sdbench: in turn ~11.4 MB/s
+    // with rd_cart 1 MB + PI copy; the card alone 19-22.6, the PI alone 23). USB keeps priority over SD in that window.
+    assign sd_dma_sdram_request = (!n64_scb.pi_sdram_active || n64_scb.pi_usb_ok) && sd_dma_bus.request && !sd_dma_bus.address[26];
 
     assign n64_flash_request = n64_bus.request && (n64_bus.address[26:24] == 3'b100);
     assign cfg_flash_request = !n64_scb.pi_flash_active && cfg_bus.request && (cfg_bus.address[26:24] == 3'b100);
