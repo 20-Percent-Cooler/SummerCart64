@@ -1,4 +1,4 @@
-"""Counts isolated dark single-source-pixel specks in flat areas of 1920x1080 grabs (GBS SDRAM errors): speck.py PNG..."""
+"""Counts isolated dark single-source-pixel specks in flat areas of 1920x1080 grabs (memory errors in an external scaler): speck.py PNG..."""
 import sys, numpy as np
 from PIL import Image, ImageFilter
 R = 5

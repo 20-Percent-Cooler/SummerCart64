@@ -15,3 +15,4 @@
 /sw/usb245/build/
 /sw/usb245/*.z64
 **/__pycache__/
+**/flex*.log

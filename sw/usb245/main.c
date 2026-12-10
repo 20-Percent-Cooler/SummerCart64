@@ -2,7 +2,9 @@
  * sc64stream: show frames the Mac writes into the SummerCart64's SDRAM (stream.py).
  *
  * SDRAM layout (SC64 address; the N64 sees it at +0x10000000):
- *   0x02000000  header: 'STRM', seq (u32), mode (u32: bit 0 = 640 wide, bit 1 = 8-bit, bit 2 = tiles), reserved,
+ *   0x02000000  header: 'STRM', seq (u32), mode (u32: bit 0 = 640 wide, bit 1 = 8-bit, bit 2 = tiles; bits 3-7
+ *               below; bit 8 = DCT tiles (dct.py), bit 9 = profile S, bit 10 = profile L (neither: M), bit 11 = VI
+ *               de-dither), +0x0C ahead (frames the Mac may run ahead; bit 8 = phase-locked catch-up),
  *               +0x10 audio write position (u32, bytes written since the start, never wraps in practice)
  *               +0x20 ACK, written by the N64 (the Mac sets ROM_WRITE_ENABLE): the last tiles frame applied;
  *                     bit 31 = send a keyframe
@@ -21,17 +23,17 @@
  *               (8 rows of 32 bytes). The N64 applies every frame in order (the Mac waits on ACK, at most 3
  *               ahead), one per vblank, straight into the one framebuffer on screen (see "DIRECT display" below;
  *               only 32-bit-wire 480i still uses field masters + a full-screen copy).
- *               The SC64 can't carry 640x240 16-bit at 60 fps raw (USB + cart reads add up); a typical N64 game
- *               frame changes 6-18 % of its tiles.
+ *               Stock gateware can't carry 640x240 16-bit at 60 fps raw (USB + cart reads add up; this fork's
+ *               overlap + prefetch gateware can); a typical N64 game frame changes 6-18 % of its tiles.
  *   0x02010000  audio ring, 256 KiB: 48 kHz stereo 16-bit big-endian (1.36 s)
  *   0x02100000  slot 0, + 0x100000 per slot, 4 slots: one frame each, no padding. 16-bit: RGBA5551 big-endian.
  *               8-bit: a 256-entry RGBA5551 palette (512 bytes), then one index byte per pixel; the N64 expands
- *               it into the framebuffer. Half the bytes: the SC64 can't serve the N64's cart reads and the
- *               Mac's USB writes at the same time, so the two add up (16-bit 320x240: 13.6 + 10.6 ms = 41 fps).
+ *               it into the framebuffer. Half the bytes: on stock gateware the N64's cart reads and the
+ *               Mac's USB writes add up (16-bit 320x240: 13.6 + 10.6 ms = 41 fps).
  * The Mac writes the frame into slot seq % 4, then the header. The N64 polls the header; a new seq is DMAed
  * straight into a free framebuffer and shown on the next vblank (frames the N64 can't keep up with are skipped).
  * The cartridge bus runs at lat 0x10, pwd 0x02, pgs 0x0F, rls 0x01: pibench ~22.5 MB/s, clean 5/5 with the PI prefetch
- * gateware (n64_pi.sv, firmware v2.20.2-piprefetch2). Stock gateware is clean only to pwd 03 / rls 02 (16.4 MB/s), and
+ * gateware (n64_pi.sv, firmware v2.20.2-usb245.2). Stock gateware is clean only to pwd 03 / rls 02 (16.4 MB/s), and
  * the usb-overlap builds only to pwd 04 (14.6): on those, put the old line back (lat 0x10, pwd 0x04, pgs 0x07, rls 0x02).
  * lat 0x05 (22.9 MB/s in pibench's 1 MiB DMAs) is NOT safe here: single io_reads of the header came back wrong while the
  * Mac's USB writes held the SDRAM (the first word has to arrive within the latency): 2026-12-08 assert in audioPump.
@@ -550,7 +552,7 @@ static bool sPlBusy[NPB];
 static volatile uint32_t sFieldBase;   /* 480i split fields (fieldVi): physical address of field 0's half, 0 = off */
 #define FIELD_BYTES (640 * 240 * 4)
 static int sPHead, sPCount;
-/* --dct S|M (mode bits 8/9): fixed-length DCT tiles (dct.py has the format). When a frame's DMA is done the RSP
+/* --dct L|M|S (mode bits 8/9/10): fixed-length DCT tiles (dct.py has the format). When a frame's DMA is done the RSP
  * decodes its tiles (rsp_dct.S, tile code from gen_dct.py) into sDec: Y 8 x 16 bytes, then 8 rows of U and V
  * (planar, PERM lane order), which the RSP YUV blit takes with a0 bits 20 + 21. rspq runs the two in order. */
 static uint8_t *sDec[NPB];   /* MAX_TILES * 256 each; NULL without the Pak */

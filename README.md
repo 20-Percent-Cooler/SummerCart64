@@ -1,11 +1,13 @@
 # SummerCart64 - a fully open source N64 flashcart
 
 > **This is an unofficial fork** (branch `usb245-streaming`, based on SummerCart64 v2.20.2).
-> It adds three FPGA changes and a video-streaming demo; see [`sw/usb245/README.md`](sw/usb245/README.md):
+> It adds FPGA changes and a video-streaming demo; see [`sw/usb245/README.md`](sw/usb245/README.md):
 > - USB DMA can write SDRAM while the N64 reads the cart (stock blocks it).
 > - An optional 60 MHz synchronous 245 FIFO USB link (27 MB/s write).
 > - Faster cart reads (PI read prefetch): about 22.5 MB/s clean, up from 16.4 MB/s.
-> - `sc64stream`: video from a computer to the N64 at 60 fps (640x240 / 480i, 16- and 32-bit, YUV 4:2:0/4:2:2) with audio.
+> - `sc64stream`: video from a computer, or from a recording on the SD card, to the N64 at 60 fps (240p / 480i;
+>   16-bit, 24/32-bit, YUV 4:2:0/4:2:2 or DCT tiles decoded on the RSP) with audio.
+> - Branch `sd-overlap` (not in a release yet): the SD card's DMA may also write SDRAM during cart reads.
 >
 > **64DD emulation is removed in this fork** (it freed FPGA logic for the faster reads).
 >
@@ -24,7 +26,7 @@
    - EEPROM 4k/16k, SRAM and FlashRAM save types with an automatic writeback to the SD card (no reset button press required)
 
  - **Hardware-Dependent Game Features**
-   - 64DD add-on emulation
+   - 64DD add-on emulation (upstream only: removed in this fork)
    - Battery backed real time clock (RTC)
 
  - **Menu**

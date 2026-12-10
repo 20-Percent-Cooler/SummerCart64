@@ -1,4 +1,4 @@
-"""Fixed-length DCT tiles for sc64stream (--dct S|M).
+"""Fixed-length DCT tiles for sc64stream (--dct L|M|S).
 
 A 16x8 YUV 4:2:2 tile is four 8x8 blocks: Y left, Y right, U, V (the JPEG 4:2:2 MCU). Each block keeps the DCT
 coefficients X[u][v] (u = vertical, v = horizontal frequency) up to a diagonal u + v <= N, in diagonal order

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Stream a video to the N64 through the SummerCart64 (the sc64stream ROM must be running).
 
-    stream.py INPUT [--wide] [--fps N] [--loop]      INPUT: any ffmpeg input (file, URL, "testsrc")
-    --wide   640x240 instead of 320x240 (the N64 shows ~30-50 fps there: one frame is 21 ms on the bus)
+    stream.py INPUT [options]      INPUT: any ffmpeg input (file, URL, "testsrc"); --help lists the options
 
-Frames are letterboxed to 4:3, converted to RGBA5551 and written to SDRAM slot seq % 4, then the header (see main.c).
-The ROM's log (FPS, JOY) is printed as it arrives.
+Each picture is scaled and letterboxed to 4:3 (or --anamorphic), then sent as whole frames (320x240) or, with
+--tiles / --interlaced, as only the 16x8 tiles that changed, in the format the mode picks (16-bit, 24/32-bit, YUV or
+DCT). Frames go to SDRAM slot seq % 4, then the header (layout and mode bits: main.c). With --record the stream goes
+to a file for SD card playback instead (sdrec.py). The ROM's log (FPS, JOY) is printed as it arrives.
 """
 import math, argparse
 import re
@@ -23,7 +24,7 @@ import dct
 
 # --preset: tested option sets (values are argparse defaults, so an explicit option still overrides them)
 PRESETS = {
-    # 2026-12-10, Switch 2 BotW clip (60 fps, 16:9) on the GBS-C PRO, Motion Adaptive deinterlace, 1080p out:
+    # 2026-12-10, a 60 fps 16:9 game clip through an external scaler (Motion Adaptive deinterlace, 1080p out):
     # 47-48 fields/s, ~1 frame in 300 skipped in the busiest scenes, 0 audio underruns, ~10.7 MB/s (~1.3 GB / 2 min).
     # Both fields of a frame are one moment, so Motion Adaptive weaves them: full 480 lines even in motion.
     # Add --anamorphic for 16:9 sources on a full-width (16:9) output.
@@ -63,7 +64,7 @@ def main():
                     help="output rate (default the N64's NTSC VI rate, so the Mac's clock matches the vblanks: 59.826 "
                          "for 240p, 59.94 fields for 480i)")
     ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--rgb16", action="store_true", help="16-bit frames (41 fps at 320x240) instead of 8-bit + palette")
+    ap.add_argument("--rgb16", action="store_true", help="16-bit whole frames at 320x240 instead of 8-bit + palette")
     ap.add_argument("--tiles", action="store_true", help="16-bit, only the changed 16x8 tiles (exact; for 640x240 at 60 fps)")
     ap.add_argument("--rgb32", action="store_true",
                     help="32-bit tiles (implies --tiles): RGBA8888, twice the bytes of 16-bit (the N64's DAC shows 7 bits "
@@ -77,7 +78,7 @@ def main():
                     help="as --yuv but 4:2:2: colour at full vertical resolution, 2/3 of --rgb24 (for clean sources "
                          "with sharp coloured edges)")
     ap.add_argument("--dct", choices=["L", "M", "S"],
-                    help="as --yuv422, but each tile as fixed-length DCT blocks (dct.py): L = 160 bytes per tile (every "
+                    help="as --yuv422, but each tile as fixed-length DCT blocks (dct.py): L = 176 bytes per tile (every "
                          "luma coefficient, ~52 dB luma on Switch game video), M = 96 bytes (~42 dB), S = 64 (~37 dB); "
                          "lossy. The RSP decodes it (rsp_dct.S). 480i: a field over the profile's budget goes as the next "
                          "cheaper one (L -> M -> S)")
@@ -115,10 +116,10 @@ def main():
                          "frame held 2 vblanks, half the data a second)")
     ap.add_argument("--lock", type=float, default=None, metavar="MS",
                     help="phase-lock the sends to the N64's vblank: each frame ready MS ms before its placement "
-                         "(default 2 for progressive tiles, 5 for 480i, 8 for 480i --dct L; -1 = off)")
+                         "(default 2 for progressive tiles, 5 for 480i, 8 for 480i --dct L; film mode 20, or 30 for 480i; -1 = off)")
     ap.add_argument("--max-tiles", type=int, default=None, metavar="N",
                     help="tiles: at most N tiles a field / frame, the most changed first (a tile held back gains "
-                         "priority each time); the rest follow in the next ones. Default 1000 for 480i --dct (the "
+                         "priority each time); the rest follow in the next ones. Default for 480i --dct: L 880, M 1000, S 1200 (the "
                          "N64 draws ~1000 in a field), else no limit; 0 = no limit")
     ap.add_argument("--max-tiles-s", type=int, default=1200, metavar="N",
                     help="480i --dct M: a field over --max-tiles goes as profile S instead (softer, decodes faster), "
@@ -158,7 +159,7 @@ def main():
     ap.add_argument("--audio-lead", type=float, default=100,
                     help="--record: ms of audio each record carries ahead of its picture (the N64 queues 150 ms of "
                          "audio before playing; the card player runs ~3 fields ahead)")
-    ap.add_argument("--port", default=None, help="'usb' for libusb straight to the FT232H, default the macOS serial driver")
+    ap.add_argument("--port", default=None, help="'usb245' (245 FIFO mode), 'usb' (libusb, FT1248), 'tcp[:PORT]' (emulated SC64, localhost:9064); default the macOS serial driver")
     ap.add_argument("--preset", choices=sorted(PRESETS),
                     help="a tested set of options (explicit options still win): " +
                          "; ".join(f"{k}: {v['_about']}" for k, v in sorted(PRESETS.items())))
