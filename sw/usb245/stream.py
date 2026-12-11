@@ -121,6 +121,11 @@ def main():
                     help="tiles: at most N tiles a field / frame, the most changed first (a tile held back gains "
                          "priority each time); the rest follow in the next ones. Default for 480i --dct: L 880, M 1000, S 1200 (the "
                          "N64 draws ~1000 in a field), else no limit; 0 = no limit")
+    ap.add_argument("--burst", type=int, default=0, metavar="N",
+                    help="with --max-tiles: a scene cut may send up to N tiles over the limit (the whole new picture "
+                         "instead of a patchwork for a field or two), paid back a quarter a field; quieter fields save "
+                         "up to N. The long-run rate stays --max-tiles. For SD card recordings: the player reads 3 "
+                         "records ahead")
     ap.add_argument("--max-tiles-s", type=int, default=1200, metavar="N",
                     help="480i --dct M: a field over --max-tiles goes as profile S instead (softer, decodes faster), "
                          "up to N tiles (default 1200: all of them, no blocks left behind on a flash / cut); 0 = off")
@@ -368,6 +373,9 @@ def main():
     mirror = [None, None]     # what the N64 has, per field (progressive: [0])
     held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
     stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
+    bucket = [0]   # --burst: tiles saved (> 0) or borrowed (< 0) against --max-tiles
+    cuts_n = [0]   # --burst: scene-cut fields that could borrow
+    prev_src, prev_sd = [None, None], [0.0, 0.0]   # --burst: each field's last picture (green) and step, the cut test
     tiles_sent = 0
     prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]; half_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
     last_ack = [0x80000000]
@@ -521,6 +529,22 @@ def main():
             else:
                 ch = (T != M).any(axis=(2, 3))
             if lim: ch |= stale[field]
+        if lim and a.burst:
+            # --burst: savings from quieter fields are spent; a scene cut may also borrow,
+            # up to --burst in all, and send the whole picture instead of a patchwork; debt is paid back a quarter
+            # a field (the long-run rate stays --max-tiles; the card player reads 3 records ahead)
+            # A cut: this field's picture differs a lot from its last one (mean green step > 30) and suddenly (> 3x
+            # the step before). Not "most tiles pending": a busy shot that never catches up has that every field
+            # (BBB's forest: ~940 of ~960, which used the borrowing up before the real cut); a whip pan ramps up.
+            g = ((v >> 16) & 255).astype(np.int16) if a.rgb32 else (((v >> 6) & 31) * 8).astype(np.int16)
+            sd = float(np.abs(g - prev_src[field]).mean()) if prev_src[field] is not None else 0.0
+            cut = not key and sd > 30 and sd > 3 * prev_sd[field]
+            prev_src[field], prev_sd[field] = g, sd
+            b = bucket[0]
+            allow = lim + (b if b > 0 else -((-b + 3) // 4))
+            if cut:
+                allow = max(allow, lim + max(b, 0) + a.burst + min(b, 0)); cuts_n[0] += 1
+            lim = max(1, min(rows * cols, allow))
         cpy = None
         if a.copies and a.interlaced and a.dct and not key and ch.any() and not stale[field].any():
             cpy = find_copies(v, mirror[field], ch)
@@ -588,6 +612,7 @@ def main():
             held[field][ch & ~sel] += 1
             ch = sel
         if lim: held[field][ch] = 0; stale[field][ch] = False
+        if a.max_tiles and a.burst: bucket[0] = min(a.burst, bucket[0] + a.max_tiles - int(ch.sum()))
         idx = np.flatnonzero(ch).astype(">u2")
         Hs = None
         if hg is not None:   # half tiles last (top-left tile index | 0x8000, ascending), pixels 2 x 2 averaged
@@ -757,7 +782,7 @@ def main():
                 raise SystemExit(1)     # run.sh starts a fresh process
         n += 1
         if time.time() - t0 >= 5:
-            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}, half {half_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") if a.tiles else ""
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}, half {half_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") + (f", scene cuts {cuts_n[0]}" if a.burst else "") if a.tiles else ""
             print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
                   " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
             if lk["sl"]:
