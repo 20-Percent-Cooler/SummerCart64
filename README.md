@@ -7,9 +7,9 @@
 > - Faster cart reads (PI read prefetch): about 22.5 MB/s clean, up from 16.4 MB/s.
 > - `sc64stream`: video from a computer, or from a recording on the SD card, to the N64 at 60 fps (240p / 480i;
 >   16-bit, 24/32-bit, YUV 4:2:0/4:2:2 or DCT tiles decoded on the RSP) with audio.
-> - Branch `sd-overlap` (not in a release yet): the SD card's DMA may also write SDRAM during cart reads.
+> - The SD card's DMA may also write SDRAM during cart reads.
 >
-> **64DD emulation is removed in this fork** (it freed FPGA logic for the faster reads).
+> 64DD emulation is kept (release v2.20.2-usb245.2 had it removed; it is back on this branch, untested with disk images).
 >
 > Experimental. For the real SummerCart64, see [Polprzewodnikowy/SummerCart64](https://github.com/Polprzewodnikowy/SummerCart64).
 [<img src="assets/sc64_logo.svg" />](assets/sc64_logo.svg)
@@ -26,7 +26,7 @@
    - EEPROM 4k/16k, SRAM and FlashRAM save types with an automatic writeback to the SD card (no reset button press required)
 
  - **Hardware-Dependent Game Features**
-   - 64DD add-on emulation (upstream only: removed in this fork)
+   - 64DD add-on emulation
    - Battery backed real time clock (RTC)
 
  - **Menu**

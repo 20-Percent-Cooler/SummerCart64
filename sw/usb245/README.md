@@ -8,7 +8,7 @@ with it to the upstream project.
 
 ## What the gateware changes do
 
-Changes 1-4 are on the `usb245-streaming` branch, on top of SummerCart64 v2.20.2; change 5 is on `sd-overlap`:
+All changes are on the `usb245-streaming` branch, on top of SummerCart64 v2.20.2:
 
 1. **USB writes during N64 cart reads** (`fw/rtl/memory/memory_arbiter.sv`, `n64_pi.sv`, `n64_scb.sv`).
    Stock gateware blocks USB DMA writes to SDRAM while the N64 reads the cart, so USB and PI transfer times add
@@ -29,16 +29,15 @@ Changes 1-4 are on the `usb245-streaming` branch, on top of SummerCart64 v2.20.2
      latency at `0x10` (with `0x05`, single-word reads failed while USB was busy). `sc64stream` switches per
      transfer (`piFast()` / `piSlow()` in `main.c`).
    - Retail games use slow timings and are unaffected.
-4. **64DD support removed** (`n64_dd_none` in `fw/rtl/n64/n64_dd.sv`). It freed the logic that timing needed
-   after the prefetch change. The N64 sees no 64DD drive; `.ndd` disk images don't work with this firmware.
-   Undo: instantiate `n64_dd` again in `n64_top.sv`.
-5. **SD card reads during N64 cart reads** (branch `sd-overlap`, not in a release yet; `memory_arbiter.sv`). The SD
-   card's DMA gets the same window as USB in change 1. SD read overlapped with a PI copy: 11.4 -> 12.75 MB/s.
-   Playing a recording that peaks at 10.8 MB/s from the SD card: late-data zones went from 10-100 per 5 s to about
-   none, audio underruns from about 8 to about 1.5 a minute. Build it yourself (`docs/06_build_guide.md`); timing
-   closes at 100.5 MHz, 93 % of the slices.
+4. **SD card reads during N64 cart reads** (`memory_arbiter.sv`). The SD card's DMA gets the same window as USB in
+   change 1. SD read overlapped with a PI copy: 11.4 -> 12.75 MB/s. Playing a recording that peaks at 10.8 MB/s
+   from the SD card: late-data zones went from 10-100 per 5 s to about none, audio underruns from about 8 to about
+   1 a minute.
+5. **64DD support is back.** Release v2.20.2-usb245.2 had it removed (`n64_dd_none`) because the first prefetch
+   build didn't meet timing; with the final prefetch it fits again next to both USB modes. Streaming and SD
+   playback measure the same with it. 64DD disk images themselves are not tested on this build yet.
 
-Timing closes at about 103 MHz (100 MHz needed) on `usb245-streaming`. Icarus Verilog testbenches are in `fw/sim/` (`tb_ft245.sv`,
+Timing closes at about 103 MHz (100 MHz needed), 97 % of the slices, so there is little room left for more logic. Icarus Verilog testbenches are in `fw/sim/` (`tb_ft245.sv`,
 `tb_usb.sv`).
 
 ## Files
@@ -128,8 +127,8 @@ A stream can be recorded to a file and played from the cart's SD card, with no c
 3. Boot `sc64stream`. The waiting screen lists the files: Up/Down picks one, Start plays it (looping), Start again
    stops. "file too fragmented" means the file needs to be copied again in one piece.
 
-The card and the cart bus take turns on stock and `usb245-streaming` gateware (about 11.4 MB/s together), so streams
-that peak near that rate stutter. The `sd-overlap` gateware (change 5 above) lets them overlap.
+On stock gateware and release v2.20.2-usb245.2 the card and the cart bus take turns (about 11.4 MB/s together), so
+streams that peak near that rate stutter. This branch's gateware (change 4 above) lets them overlap.
 
 ## Limits and known problems
 

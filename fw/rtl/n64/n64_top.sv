@@ -60,7 +60,7 @@ module n64_top (
         .n64_pi_ad(n64_pi_ad)
     );
 
-    n64_dd_none n64_dd_inst (   // 64DD support removed: frees logic (and register-read timing) for the PI prefetch
+    n64_dd n64_dd_inst (
         .clk(clk),
         .reset(reset),
 

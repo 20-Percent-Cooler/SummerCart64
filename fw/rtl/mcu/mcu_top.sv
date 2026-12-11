@@ -831,8 +831,6 @@ module mcu_top (
                         bootloader_skip,
                         n64_scb.bootloader_enabled
                     } <= reg_wdata[11:0];
-                    n64_scb.ddipl_enabled <= 1'b0;   // 64DD support removed (n64_dd_none): the N64 sees no drive
-                    n64_scb.dd_enabled <= 1'b0;
                 end
 
                 REG_CFG_DATA_0: begin
