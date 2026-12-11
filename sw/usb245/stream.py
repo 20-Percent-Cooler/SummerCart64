@@ -187,6 +187,12 @@ def main():
                     help="write the stream to FILE for SD card playback (sdrec.py) instead of sending it: no N64 "
                          "needed, runs as fast as the encoder")
     ap.add_argument("--record-secs", type=float, default=0, help="--record: stop after this many seconds (0: the input's end)")
+    ap.add_argument("--audio-hz", type=int, default=48011,
+                    help="the rate the sound is resampled to: what the N64 really plays when set to 48 kHz (NTSC VI "
+                         "clock 48681812 / 1014 = 48010.7 Hz), so sound and picture keep step over a long film")
+    ap.add_argument("--audio-ms", type=float, default=250,
+                    help="sound kept queued on the N64, by its own read position (ROMs that report it at HDR + 0x2C; "
+                         "older ROMs: paced by the Mac's clock)")
     ap.add_argument("--audio-lead", type=float, default=100,
                     help="--record: ms of audio each record carries ahead of its picture (the N64 queues 150 ms of "
                          "audio before playing; the card player runs ~3 fields ahead)")
@@ -285,7 +291,7 @@ def main():
     ar, aw = os.pipe()
     ff = subprocess.Popen(["ffmpeg", "-loglevel", "error", *src,
                            "-map", "0:v:0", "-vf", vf, "-pix_fmt", "pal8" if ci8 else "rgb24", "-f", "rawvideo", "pipe:1",
-                           "-map", "1:a:0" if a.input == "testsrc" else "0:a:0?", "-ar", "48000", "-ac", "2",
+                           "-map", "1:a:0" if a.input == "testsrc" else "0:a:0?", "-ar", str(a.audio_hz), "-ac", "2",
                            "-f", "s16be", f"pipe:{aw}"], stdout=subprocess.PIPE, pass_fds=(aw,))
     os.close(aw)
     audio, lock = bytearray(), threading.Lock()
@@ -305,15 +311,25 @@ def main():
         c = SC64(a.port)
     rec_due = [0]   # --record: audio bytes due with the next record (by its vblanks, not the Mac's clock)
     c.write(HDR + 0x10, struct.pack(">I", 0))
+    c.write(HDR + 0x2C, struct.pack(">I", 0))      # the N64's audio read position: none from an earlier session
     awr = 0
 
     clock = [None]   # t0 of the Mac's clock (set at the first frame)
+    n64rd = [0, 0.0]  # the N64's audio read position (HDR + 0x2C, 0 = not playing / older ROM) and when it was read
+    aud_lv = []       # ms of sound queued on the N64 when audio was sent (stats)
+    vbk = [0]         # vblank of the latest picture taken (stats)
+    aud_ff = []       # ms of sound ffmpeg has delivered beyond what was sent (stats)
 
     def take_audio():
         """The ring writes for the audio due by now on the Mac's clock (ffmpeg runs ahead; the write position goes
         out with the frame header, after them)."""
         nonlocal awr
-        due = int((time.perf_counter() - clock[0]) * 48000 * 4) if clock[0] is not None else 0
+        due = int((time.perf_counter() - clock[0]) * a.audio_hz * 4) if clock[0] is not None else 0
+        if 0 < n64rd[0] <= awr:    # the N64's own read position (its crystal, not the Mac's clock): keep --audio-ms queued there
+            now = time.perf_counter()
+            due = n64rd[0] + int((a.audio_ms / 1000 + min(0.1, now - n64rd[1])) * a.audio_hz) * 4
+            aud_lv.append((awr - n64rd[0]) / (a.audio_hz * 4) * 1000 - 1000 * min(0.1, now - n64rd[1]))
+        with lock: aud_ff.append(len(audio) / (a.audio_hz * 4) * 1000)
         if a.record:    # whole sectors (the card reads them straight into the ring); wait for ffmpeg's audio
             due = rec_due[0]
             t_end = time.perf_counter() + 2
@@ -412,7 +428,7 @@ def main():
     # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
     # (header +0x24 seq, +0x28 slack us). The Mac's send schedule (due, period) is steered so that slack = --lock:
     # the frame lands just before its vblank instead of 0-16 ms early. Also follows the N64's clock (no drift skips).
-    lk = {"due": None, "per": 1 / fps, "seq": 0, "sl": [], "err": [], "miss": 0, "pw": 0, "cool": 0, "shift": 0}
+    lk = {"due": None, "ph": 0.0, "per": 1 / fps, "seq": 0, "sl": [], "err": [], "miss": 0, "pw": 0, "cool": 0, "shift": 0}
 
     def lock_update(slack_us):
         T = lk["per"]
@@ -428,7 +444,12 @@ def main():
             # (--lock) before its slot, so a long wait is the target, not a miss (the N64 holds the frame before)
             if not film and slack_us / 1e6 > T / 2: lk["miss"] += 1
             err = slack_us / 1e6 - a.lock / 1000
-            lk["due"] += max(-0.0005, min(0.002, 0.25 * err))
+            # the phase moves within -1 .. +3 fields of the schedule only: frames that sit long before their slot
+            # (film holds) kept pushing it later, ~10 ms a second unbounded: the picture ran ~1 % slow, behind the
+            # sound (2 s after 3 minutes) and ffmpeg (held back by the picture queue) ran out of sound
+            step = max(-0.0005, min(0.002, 0.25 * err))
+            step = max(-T - lk["ph"], min(3 * T - lk["ph"], step))
+            lk["ph"] += step; lk["due"] += step
             lk["per"] = max(0.995 / fps, min(1.005 / fps, lk["per"] + 0.0005 * max(-0.004, min(0.004, err))))
             lk["err"].append(err * 1000)
             return
@@ -441,7 +462,8 @@ def main():
         if slack_us / 1e6 > T / 2: lk["miss"] += 1          # ready after its zone: shown a vblank late
 
     def read_ack():
-        ack, sseq, slack = struct.unpack(">III", c.read(HDR + 0x20, 12))
+        ack, sseq, slack, ard = struct.unpack(">IIII", c.read(HDR + 0x20, 16))
+        n64rd[0], n64rd[1] = ard, time.perf_counter()
         if a.lock is not None and lk["due"] is not None and sseq != lk["seq"]:
             if lk["seq"]: lock_update(slack)
             lk["seq"] = sseq
@@ -744,9 +766,10 @@ def main():
             hold = max(1, min(8, hold))
         else:
             hold = 1; vb = fi
+        vbk[0] = vb
         if a.record:
             if a.record_secs and vb / fps >= a.record_secs: break
-            rec_due[0] = int(((vb + hold) / fps + a.audio_lead / 1000) * 48000 * 4)
+            rec_due[0] = int(((vb + hold) / fps + a.audio_lead / 1000) * a.audio_hz * 4)
             due = time.perf_counter()
         elif a.lock is not None:      # the N64's schedule: one send per period, steered by lock_update
             if lk["due"] is None: lk["due"] = clock[0]
@@ -820,6 +843,13 @@ def main():
                       f"max {sl[-1]:.1f}, |err| avg {sum(abs(x) for x in er) / max(1, len(er)):.2f} ms, missed {lk['miss']} ({len(sl)})"
                       + (f", field shifts {lk['shift']}" if a.interlaced else ""), flush=True)
                 lk["sl"].clear(); lk["err"].clear(); lk["miss"] = 0; lk["shift"] = 0
+            if aud_lv:
+                r = sorted(aud_lv)
+                f = sorted(aud_ff) or [0]
+                print(f"Mac: N64 audio queued ms min {r[0]:.0f} median {r[len(r) // 2]:.0f} max {r[-1]:.0f} | "
+                      f"ffmpeg sound ahead ms min {f[0]:.0f} median {f[len(f) // 2]:.0f} | sent {awr / (a.audio_hz * 4):.2f} s "
+                      f"of sound, picture {vbk[0] / fps:.2f} s, wall {time.perf_counter() - clock[0]:.2f} s", flush=True)
+                aud_lv.clear(); aud_ff.clear()
             if ping_rtt:
                 r = sorted(1000 * x for x in ping_rtt)
                 print(f"Mac: ping round trip ms min {r[0]:.1f} median {r[len(r) // 2]:.1f} max {r[-1]:.1f} ({len(r)})", flush=True)
