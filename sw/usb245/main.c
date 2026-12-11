@@ -76,6 +76,7 @@ static const uint32_t kDctBytes[3] = { 96, 64, 176 };   /* dct.tile_bytes: profi
 /* SD card playback (sdrec.py files): a feeder on the N64 does the Mac's part (records -> slots + audio ring), and the
  * header words come from here instead of the cart */
 static bool sSd;
+static volatile bool sSdStopReq;   /* Start pressed while playing from the card */
 static uint32_t sSdHdr[5];   /* 'STRM', seq, mode, ahead, audio write position */
 static inline uint32_t hdrRead(uint32_t off) {
     if (sSd) return off < 20 ? sSdHdr[off / 4] : 0;
@@ -274,7 +275,8 @@ static bool sInVbl;   /* direct mode: the beam was in vblank at the last check *
 #define SC_ERR    0x40000000UL
 #define SD_INDEX  0x12800000UL   /* the file's index in cart SDRAM (8 bytes a record; the deployer's buffer at 0x13FE0000) */
 #define SD_EXT_MAX 4096
-#define SD_FILES  8
+#define SD_FILES  32
+#define SD_ROWS   14   /* menu lines that fit under the header */
 static struct { uint32_t fsec, lba, n; } sSdExt[SD_EXT_MAX];   /* file sector fsec.. = card sector lba.., n sectors */
 static int sSdNExt, sSdExtCur;
 static FIL sSdFil;
@@ -376,6 +378,7 @@ static void sdPump(void) {
     sdNextPart();
 }
 static void sdStop(void) {
+    sSdStopReq = false;
     if (!sSd) return;
     sdIdle(); sSdBusy = false;
     sSd = false;
@@ -395,6 +398,7 @@ static void sdScan(void) {
         strcpy(sSdName[sSdN++], fi.fname);
     }
     f_closedir(&dir);
+    qsort(sSdName, sSdN, sizeof sSdName[0], (int (*)(const void *, const void *))strcasecmp);   /* by name */
 }
 static void waitScreen(const char *msg);
 
@@ -444,7 +448,7 @@ static bool sdOpen(int i) {
 static void sdKeys(uint16_t keys, uint16_t prev) {
     const uint16_t down = keys & ~prev;
     if (keys == 0xFFFF) return;   /* no controller */
-    if (sSd) { if (down & 0x1000) sdStop(); return; }
+    if (sSd) { if (down & 0x1000) sSdStopReq = true; return; }   /* stopped by the main loop between frames */
     if (!sWaiting || !sSdN) return;   /* only on the waiting screen */
     if (io_read(HDR + 0x34) == 0x4A4F5942UL) return;   /* 'JOYB': joybridge.py has the controller (for an emulator) */
     if (down & 0x0800) { sSdSel = (sSdSel + sSdN - 1) % sSdN; waitScreen(sWaitMsg); }
@@ -1005,10 +1009,13 @@ static void waitScreen(const char *msg) {
     if (sSdN) {
         graphics_draw_text(d, 16, 64, "or from the SD card: Up/Down,");
         graphics_draw_text(d, 16, 74, "Start plays, Start again stops");
-        for (int i = 0; i < sSdN; i++) {
+        int first = sSdSel - SD_ROWS / 2;   /* a window around the selection when the list is long */
+        if (first > sSdN - SD_ROWS) first = sSdN - SD_ROWS;
+        if (first < 0) first = 0;
+        for (int i = first; i < sSdN && i < first + SD_ROWS; i++) {
             char line[72];
             snprintf(line, sizeof line, "%c %.36s", i == sSdSel ? '>' : ' ', sSdName[i]);
-            graphics_draw_text(d, 16, 92 + 10 * i, line);
+            graphics_draw_text(d, 16, 92 + 10 * (i - first), line);
         }
     } else if (sSdCard) {
         graphics_draw_text(d, 16, 64, "SD card: no .n64s files in its root");
@@ -1073,18 +1080,30 @@ int main(void) {
         /* watchdog: no new frame for 3 s (the Mac's streamer died or restarts) -> fresh display + audio state and
          * the waiting screen; the next frame brings the stream back */
         if (sSd && sSdErr) { LOG("SD read error %d\n", sSdErr); sdStop(); }
+        /* Start while playing from the card: stop here, with no frame DMA in flight (stopping from the controller
+         * check, between a frame's DMA pieces, closed the display under the DMA and hung the console) */
+        if (sSdStopReq && sDmaB < 0 && !piBusy()) { LOG("SD stop\n"); sdStop(); }
         if (sForceIdle || (!idle && get_ticks() - lastFrame > TICKS_FROM_MS(3000))) {
             if (!sForceIdle) LOG("WATCHDOG no frames for 3 s\n");
-            rspq_wait();
+            /* the same teardown as setMode: drop the direct-drawing state first (sFb, pending placements), or the
+             * main loop keeps drawing tiles into the freed 480i framebuffer under the waiting screen (hung on the
+             * console after stopping an SD file) */
+            LOG("IDLE 1 reset\n");
+            directReset(); rspq_wait();
+            sFieldBase = 0;
+            LOG("IDLE 2 close\n");
             display_close(); sMode = -1;
+            LOG("IDLE 3 mode\n");
             setMode(0);
-            waitScreen(sForceIdle ? (sSdErr ? "SD: read error - waiting for the Mac" : "SD playback stopped - waiting for the Mac")
+            LOG("IDLE 4 screen\n");
+            waitScreen(sForceIdle ? (sSdErr ? "SD: read error - waiting for the Mac" : "SD stopped - waiting for the Mac")
                                   : "stream stopped - waiting for the Mac");
             sForceIdle = false;
             last = hdrRead(4); sApplied = last;   /* the cart's header may still hold an old stream: not that one */
             sAudOn = false;
             sWantKey = 3; sDirty = false;
             idle = true;
+            LOG("IDLE 5 done\n");
         }
         /* tiles: show the master whenever it has changed and a framebuffer is free; never wait for one, so
          * the next frame's DMA isn't held up (waiting cost 6-8 ms a frame: 50 fps) */
