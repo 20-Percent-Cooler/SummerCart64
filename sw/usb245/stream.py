@@ -8,7 +8,7 @@ Each picture is scaled and letterboxed to 4:3 (or --anamorphic), then sent as wh
 DCT). Frames go to SDRAM slot seq % 4, then the header (layout and mode bits: main.c). With --record the stream goes
 to a file for SD card playback instead (sdrec.py). The ROM's log (FPS, JOY) is printed as it arrives.
 """
-import math, argparse
+import math, argparse, json
 import re
 import struct
 import os
@@ -34,6 +34,27 @@ PRESETS = {
 
 HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
 AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
+
+
+def input_matrix(path, choice):
+    """the YUV matrix for the input's conversion to RGB (ffmpeg's in_color_matrix), None for RGB / unknown inputs"""
+    if choice != "auto": return choice
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=pix_fmt,color_space,height", "-of", "json", path],
+                           capture_output=True, text=True, timeout=20)
+        st = json.loads(r.stdout)["streams"][0]
+    except Exception:
+        return None
+    pf, cs, hgt = st.get("pix_fmt", ""), st.get("color_space", "unknown"), int(st.get("height") or 0)
+    if not pf.startswith(("yuv", "yuvj", "nv", "p01", "uyvy", "yuyv")): return None   # RGB / palette input
+    if cs in ("bt709",): return "bt709"
+    if cs in ("smpte170m", "bt470bg", "bt601"): return "bt601"
+    if cs.startswith("bt2020"): return "bt2020"
+    if hgt >= 720: return "bt709"
+    print(f"Mac: warning: {os.path.basename(path)} has no colour matrix tag and is {hgt} lines: BT.601 assumed "
+          f"(--matrix bt709 if it was made from HD)", flush=True)
+    return "bt601"
 
 
 def detect_crop(src):
@@ -104,6 +125,11 @@ def main():
     ap.add_argument("--ahead", type=int, default=3, choices=(1, 2, 3),
                     help="tiles: frames the Mac may run ahead of the N64, also the N64's queue before vblank (latency "
                          "~1 frame each; 3 rides out USB hiccups, 1 for an emulator feed)")
+    ap.add_argument("--matrix", choices=["auto", "bt601", "bt709"], default="auto",
+                    help="the input's YUV colour matrix, for its conversion to RGB. auto: the input's tag; untagged: "
+                         "BT.709 from 720 lines up, else BT.601 (with a warning: tag the file). ffmpeg on its own "
+                         "used BT.601 for every untagged file, and didn't follow a BT.709 tag here (checked "
+                         "2026-12-10, ffmpeg 9.0): HD films came out with shifted colours")
     ap.add_argument("--fmv", action="store_true",
                     help="game FMV (e.g. PS1 320x224 at 15 fps): 320-wide 240p, 24-bit RGB, every change sent (--tol 0), "
                          "not stretched; film mode holds each frame (15 fps: 4 vblanks)")
@@ -227,11 +253,14 @@ def main():
     if a.anamorphic: fill = True          # 16:9 squeezed into the full frame
     # 640x240 is a 4:3 picture with 2:1 pixels: scale to 640x480's shape, then squash the height
     sf = f":flags={a.scaler}"
+    mx = input_matrix(a.input, a.matrix)
+    if mx: print(f"Mac: colour matrix {mx}", flush=True)
+    sf1 = sf + (f":in_color_matrix={mx}:out_color_matrix={mx}" if mx else "")   # the first scale: the rest follow its tag
     sharp = f",unsharp=5:5:{a.sharpen}:5:5:0" if a.sharpen > 0 else ""   # before the pad: the bars stay black
     if fill:
-        vf += f"scale={w}:{sh}{sf}{sharp}"
+        vf += f"scale={w}:{sh}{sf1}{sharp}"
     else:
-        vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease{sf}{sharp},"
+        vf += (f"scale={w}:{h * (2 if a.wide else 1)}:force_original_aspect_ratio=decrease{sf1}{sharp},"
                f"pad={w}:{h * (2 if a.wide else 1)}:(ow-iw)/2:(oh-ih)/2" + (f",scale={w}:{h}{sf}" if a.wide and not a.interlaced else ""))
     fps = a.fps                # the N64's vblank rate: the send schedule and the lock run on it
     vf += f",fps={film or fps}"     # a constant rate: the Mac paces frames on its own clock (frame i at t0 + i / fps)
