@@ -26,7 +26,9 @@ module memory_sdram (
     localparam real T_RAS = 37.0;
     localparam real T_RC = 60.0;
     localparam real T_RCD = 15.0;
-    localparam real T_REF = 7_812.5;
+    // sdram-burst: 7.75 us (775 cycles), was 7_812.5 (rounded up to 782 cycles = 7.82 us, a hair over 64 ms / 8192):
+    // the refresh can wait for a row hit or a 4-word burst and still stay under 7.9 us between refreshes
+    localparam real T_REF = 7_750.0;
     localparam real T_RP = 15.0;
 
     localparam real T_CLK = (1.0 / FREQUENCY) * 1_000_000_000.0;
@@ -73,6 +75,7 @@ module memory_sdram (
     logic [3:0] bank_ras_valid;     // tRAS met since the bank's ACT: it may be precharged
     logic request_bank_hit;         // the request's bank is open on the request's row
     logic precharge_all;            // CMD_PRE closes every bank (refresh) instead of the request's bank
+    logic column_low;               // column[0] of a READ / WRITE: the address's, or the 2nd word of a burst
 
     always_ff @(posedge clk) begin
         {sdram_cs, sdram_ras, sdram_cas, sdram_we} <= 4'(sdram_next_cmd);
@@ -84,7 +87,7 @@ module memory_sdram (
 
         case (sdram_next_cmd)
             CMD_READ, CMD_WRITE: begin
-                {sdram_ba, sdram_a} <= {mem_bus.address[25:24], 3'b000, mem_bus.address[10:1]};
+                {sdram_ba, sdram_a} <= {mem_bus.address[25:24], 3'b000, mem_bus.address[10:2], column_low};
                 sdram_dqm <= (sdram_next_cmd == CMD_WRITE) ? (~mem_bus.wmask) : 2'b00;
                 sdram_dq_output_enable <= (sdram_next_cmd == CMD_WRITE);
             end
@@ -134,7 +137,8 @@ module memory_sdram (
         S_ACTIVATING,
         S_BUSY,
         S_PRECHARGE,
-        S_REFRESH
+        S_REFRESH,
+        S_BURST         // sdram-burst: the READ of column +1 on the open row, right after the first; 2 acks
     } e_state;
 
     e_state state /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
@@ -236,6 +240,7 @@ module memory_sdram (
         sdram_next_cmd = CMD_NOP;
         next_state = state;
         precharge_all = 1'b0;
+        column_low = (state == S_BURST) || mem_bus.address[1];
 
         case (state)
             S_POWERUP: begin
@@ -275,7 +280,7 @@ module memory_sdram (
                     end
                 end else if (mem_bus.request) begin
                     if (request_bank_hit) begin
-                        next_state = S_BUSY;
+                        next_state = mem_bus.burst ? S_BURST : S_BUSY;    // the arbiter sets burst on reads only
                         sdram_next_cmd = mem_bus.write ? CMD_WRITE : CMD_READ;
                     end else if (bank_open[request_bank]) begin
                         if (bank_ras_valid[request_bank]) begin
@@ -298,6 +303,15 @@ module memory_sdram (
             S_BUSY: begin
                 if (mem_bus.ack) begin
                     next_state = S_IDLE;
+                end
+            end
+
+            S_BURST: begin
+                if (wait_counter == 5'd0) begin
+                    sdram_next_cmd = CMD_READ;      // column +1 (column_low)
+                end
+                if (wait_counter == 5'd2 + 5'(CAS_LATENCY)) begin
+                    next_state = S_IDLE;            // the 2nd word's ack is out this cycle (request drops with it)
                 end
             end
 

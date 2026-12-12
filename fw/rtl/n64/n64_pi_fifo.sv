@@ -5,6 +5,8 @@ module n64_pi_fifo (
     input flush,
 
     output full,
+    output two_plus,    // sdram-burst: 2 or more words held
+    output room2,       // sdram-burst: 2 or more words free
     input write,
     input [15:0] wdata,
 
@@ -23,6 +25,10 @@ module n64_pi_fifo (
     assign empty_or_full = fifo_wr_ptr[1:0] == fifo_rd_ptr[1:0];
     assign empty = empty_or_full && fifo_wr_ptr[2] == fifo_rd_ptr[2];
     assign full = empty_or_full && fifo_wr_ptr[2] != fifo_rd_ptr[2];
+    logic [2:0] count;
+    assign count = fifo_wr_ptr - fifo_rd_ptr;
+    assign two_plus = count[2] || count[1];
+    assign room2 = !count[2] && !(count[1] && count[0]);
 
     always_ff @(posedge clk) begin
         if (reset || flush) begin

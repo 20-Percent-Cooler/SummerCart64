@@ -319,6 +319,8 @@ module n64_pi (
     // Mem bus read FIFO controller
 
     logic read_fifo_full;
+    logic read_fifo_two_plus;
+    logic read_fifo_room2;
     logic read_fifo_write;
     logic [15:0] read_fifo_wdata;
 
@@ -340,6 +342,8 @@ module n64_pi (
         .flush(reset || !pi_reset || alel_op),
 
         .full(read_fifo_full),
+        .two_plus(read_fifo_two_plus),
+        .room2(read_fifo_room2),
         .write(read_fifo_write),
         .wdata(read_fifo_wdata),
 
@@ -462,7 +466,9 @@ module n64_pi (
     // usb-overlap / sd-overlap: the arbiter may give USB (or the SD card's DMA) one SDRAM access while a PI read's prefetch FIFO is full (no N64 request
     // pending, nothing to write); combinational so it drops the moment the N64 takes a word
     always_comb begin
-        n64_scb.pi_usb_ok = (read_port == PORT_MEM) && read_enabled && read_fifo_full && write_fifo_empty && !mem_bus.request;
+        // sdram-burst: USB/SD may go while 3+ words are buffered (the PI asks for 2 words once 2 slots are free): a
+        // USB write granted then, even a row miss, ends before the N64 has read the words left
+        n64_scb.pi_usb_ok = (read_port == PORT_MEM) && read_enabled && !read_fifo_room2 && write_fifo_empty && !mem_bus.request;
     end
 
 
@@ -473,6 +479,16 @@ module n64_pi (
     logic read_enabled;
     logic first_write_op;
     logic read_stale;   // a read still in flight when a new address came: its word belongs to the old burst
+    logic read_burst_left;          // sdram-burst: the 2nd ack is still to come after the next one
+    logic [26:0] read_next_address;
+    logic read_last_ack;
+
+    assign read_next_address = load_starting_address ? starting_address[26:0] : mem_bus.address;
+    assign read_last_ack = mem_bus.ack && !read_burst_left;
+
+    // sdram-burst: an SDRAM read at a 2-word aligned address waits until 2 FIFO slots are free and fetches 2 at once
+    logic read_burstable;
+    assign read_burstable = !read_next_address[26] && !read_next_address[1];
 
     always_ff @(posedge clk) begin
         write_fifo_read <= 1'b0;
@@ -481,10 +497,12 @@ module n64_pi (
 
         if (reset || !pi_reset) begin
             mem_bus.request <= 1'b0;
+            mem_bus.burst <= 1'b0;
+            read_burst_left <= 1'b0;
             read_enabled <= 1'b0;
             read_stale <= 1'b0;
         end else begin
-            if (alel_op && mem_bus.request && !mem_bus.write && !mem_bus.ack) begin
+            if (alel_op && mem_bus.request && !mem_bus.write && !read_last_ack) begin
                 read_stale <= 1'b1;
             end
 
@@ -506,6 +524,8 @@ module n64_pi (
             if (!mem_bus.request) begin
                 if ((write_port == PORT_MEM) && !write_fifo_empty) begin
                     mem_bus.request <= 1'b1;
+                    mem_bus.burst <= 1'b0;
+                    read_burst_left <= 1'b0;
                     mem_bus.write <= 1'b1;
                     mem_bus.wdata <= write_fifo_rdata;
                     write_fifo_read <= 1'b1;
@@ -514,18 +534,27 @@ module n64_pi (
                         mem_bus.address <= starting_address;
                         first_write_op <= 1'b0;
                     end
-                end else if ((read_port == PORT_MEM) && !read_fifo_full && read_enabled) begin
+                end else if ((read_port == PORT_MEM) && !read_fifo_full && read_enabled && (read_fifo_room2 || !read_burstable)) begin
                     mem_bus.request <= 1'b1;
                     mem_bus.write <= 1'b0;
+                    // sdram-burst: 2 words in one request when the address is 2-word aligned, the target is SDRAM
+                    // and the FIFO has room for both
+                    mem_bus.burst <= read_burstable;
+                    read_burst_left <= read_burstable;
                 end
             end
 
             if (mem_bus.ack) begin
-                mem_bus.request <= 1'b0;
                 if (!read_stale) begin
                     mem_bus.address[16:0] <= mem_bus.address[16:0] + 2'd2;
                 end
-                read_stale <= 1'b0;
+                if (read_last_ack) begin
+                    mem_bus.request <= 1'b0;
+                    mem_bus.burst <= 1'b0;
+                    read_stale <= 1'b0;
+                end else begin
+                    read_burst_left <= 1'b0;
+                end
             end
 
             if (end_op) begin

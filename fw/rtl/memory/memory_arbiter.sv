@@ -58,10 +58,12 @@ module memory_arbiter (
     assign sd_dma_bram_request = sd_dma_bus.request && (sd_dma_bus.address[26:24] >= 3'b101);
 
     e_source_request sdram_source_request;
+    logic sdram_burst_left;         // sdram-burst: the 2nd ack is still to come (the source stays selected)
 
     always_ff @(posedge clk) begin
         if (reset) begin
             sdram_mem_bus.request <= 1'b0;
+            sdram_burst_left <= 1'b0;
         end else begin
             if (!sdram_mem_bus.request) begin
                 sdram_mem_bus.request <= (
@@ -71,11 +73,15 @@ module memory_arbiter (
                     sd_dma_sdram_request
                 );
 
+                sdram_mem_bus.burst <= 1'b0;
+                sdram_burst_left <= 1'b0;
                 if (n64_sdram_request) begin
                     sdram_mem_bus.write <= n64_bus.write;
                     sdram_mem_bus.wmask <= n64_bus.wmask;
                     sdram_mem_bus.address <= n64_bus.address;
                     sdram_mem_bus.wdata <= n64_bus.wdata;
+                    sdram_mem_bus.burst <= n64_bus.burst && !n64_bus.write;
+                    sdram_burst_left <= n64_bus.burst && !n64_bus.write;
                     sdram_source_request <= SOURCE_N64;
                 end else if (cfg_sdram_request) begin
                     sdram_mem_bus.write <= cfg_bus.write;
@@ -99,7 +105,11 @@ module memory_arbiter (
             end
 
             if (sdram_mem_bus.ack) begin
-                sdram_mem_bus.request <= 1'b0;
+                if (sdram_burst_left) begin
+                    sdram_burst_left <= 1'b0;
+                end else begin
+                    sdram_mem_bus.request <= 1'b0;
+                end
             end
         end
     end
