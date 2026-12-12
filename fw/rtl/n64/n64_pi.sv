@@ -111,15 +111,22 @@ module n64_pi (
 
     // Input and output data sampling
 
-    logic n64_pi_ad_oe;
+    // One output enable per pin, so each packs into its pin's tristate register: the same enable timing on all 16
+    // pins in every build (a single fabric register fanned out to 16 pads was placement-dependent).
+    logic [15:0] n64_pi_ad_oe /* synthesis syn_preserve = 1 */;
     logic [15:0] n64_pi_ad_out;
     logic [15:0] n64_pi_dq_in;
     logic [15:0] n64_pi_dq_out;
 
-    assign n64_pi_ad = n64_pi_ad_oe ? n64_pi_ad_out : 16'hZZZZ;
+    genvar pi_bit;
+    generate
+        for (pi_bit = 0; pi_bit < 16; pi_bit++) begin : pi_ad_tristate
+            assign n64_pi_ad[pi_bit] = n64_pi_ad_oe[pi_bit] ? n64_pi_ad_out[pi_bit] : 1'bZ;
+        end
+    endgenerate
 
     always_ff @(posedge clk) begin
-        n64_pi_ad_oe <= pi_reset && (pi_mode == PI_MODE_VALID) && !pi_read && (read_port != PORT_NONE);   // one stage sooner: faster PI timings
+        n64_pi_ad_oe <= {16{pi_reset && (pi_mode == PI_MODE_VALID) && !pi_read && (read_port != PORT_NONE)}};   // one stage sooner: faster PI timings
         n64_pi_ad_out <= n64_pi_dq_out;
         n64_pi_dq_in <= n64_pi_ad;
     end
@@ -239,6 +246,16 @@ module n64_pi (
                         n64_scb.pi_sdram_active <= 1'b1;
                     end
                 end
+            end
+
+            // sdram-banks: domain 2 window 0x0C00_0000-0x0FFF_FFFF = the whole 64 MiB SDRAM (retail carts never use it),
+            // so software can read the cart's memory on domain 2, whose timing some consoles don't floor (ModRetro M64:
+            // domain 1 is held at retail speed). Writes only with ROM writes enabled, as for the ROM area.
+            if (pi_addr_high >= 16'h0C00 && pi_addr_high < 16'h1000) begin
+                read_port <= PORT_MEM;
+                write_port <= n64_scb.rom_write_enabled ? PORT_MEM : PORT_NONE;
+                mem_offset <= (-32'h0C00_0000);
+                n64_scb.pi_sdram_active <= 1'b1;
             end
 
             if (n64_scb.bootloader_enabled) begin
