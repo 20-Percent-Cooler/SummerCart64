@@ -33,6 +33,9 @@ PRESETS = {
 }
 
 HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
+# --banked (Cart Cinema 64 only, mode bit 12): slot i in SDRAM bank i, for the sdram-banks gateware (a row open per
+# bank: the USB writes into one slot and the N64's reads of another stop closing each other's rows)
+BANKED_SLOTS = [0x00C00000, 0x01C00000, 0x02100000, 0x03100000]
 AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
 
 
@@ -183,6 +186,11 @@ def main():
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
+    ap.add_argument("--banked", action="store_true",
+                    help="Cart Cinema 64 + sdram-banks gateware: the 4 frame slots in the 4 SDRAM banks (faster on both consoles)")
+    ap.add_argument("--window", action="store_true",
+                    help="Cart Cinema 64 + sdram-banks gateware: the console reads the slots through the domain 2 window "
+                         "at 05/04/0D/02 (the ModRetro M64, whose cart bus is held at retail speed; use with --banked)")
     ap.add_argument("--record", metavar="FILE",
                     help="write the stream to FILE for SD card playback (sdrec.py) instead of sending it: no N64 "
                          "needed, runs as fast as the encoder")
@@ -281,7 +289,7 @@ def main():
     DITH = MAGIC[(fy % 4)[:, None], (np.arange(w) % 4)[None, :]][..., None]
     if a.interlaced and a.dither_field1:   # the odd field gets the inverted square: screen-line pairs then average
         DITH[1::2] = 7 - DITH[1::2]          # flat, instead of both fields' rows lining up as a horizontal grid
-    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0) | (2048 if dith else 0)
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0) | (2048 if dith else 0) | (4096 if a.banked else 0) | (8192 if a.window else 0)
     src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
           (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
     # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
@@ -306,6 +314,7 @@ def main():
         from sdrec import Recorder
         if not a.tiles: ap.error("--record needs a tiles mode (--interlaced, --rgb32, --yuv ...)")
         if a.loop and not a.record_secs: ap.error("--record --loop needs --record-secs")
+        if a.banked or a.window: ap.error("--record writes the card's own layout: no --banked / --window")
         c = Recorder(a.record, HDR, SLOT0, STEP, SLOTS, AUD_RING, AUD_SIZE, a.fps, film)
     else:
         c = SC64(a.port)
@@ -813,7 +822,7 @@ def main():
                 if time.perf_counter() - ping_t[0] > 0.5:   # a latency probe twice a second, in the same round trip
                     ping_n[0] += 1; ping_t[0] = time.perf_counter(); ping_sent[ping_n[0]] = ping_t[0]
                     pw = [(HDR + 0x30, struct.pack(">I", ping_n[0]))]
-                c.write_many(pw + aud + [(SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
+                c.write_many(pw + aud + [(BANKED_SLOTS[seq % SLOTS] if a.banked else SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
                                          (HDR, b"STRM" + struct.pack(">IIII", seq, mode, hdr_ahead, awr))])
                 next_par ^= 1
             tq = time.perf_counter(); prof["usb"] += tq - tp; pmax["usb"] = max(pmax["usb"], tq - tp); tp = tq
