@@ -67,7 +67,7 @@ module memory_sdram (
     // each other's rows. Bank = address[25:24] (16 MiB each), row = address[23:11], column = address[10:1].
     logic [1:0] request_bank;
     logic [12:0] request_row;
-    logic [3:0] bank_open;
+    logic [3:0] bank_open /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
     logic [12:0] bank_row [4];
     logic [2:0] bank_ras_counter [4];
     logic [3:0] bank_ras_valid;     // tRAS met since the bank's ACT: it may be precharged
@@ -137,7 +137,7 @@ module memory_sdram (
         S_REFRESH
     } e_state;
 
-    e_state state;
+    e_state state /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
     e_state next_state;
 
     always_ff @(posedge clk) begin
@@ -151,7 +151,8 @@ module memory_sdram (
     logic [13:0] refresh_counter;
     logic [4:0] wait_counter;
     logic powerup_done;
-    logic pending_refresh;
+    logic pending_refresh /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
+    logic [3:0] refresh_defer;     // cycles the pending refresh has waited for row hits (at most 15)
 
     always_ff @(posedge clk) begin
         refresh_counter <= refresh_counter + 1'd1;
@@ -164,6 +165,12 @@ module memory_sdram (
         if (powerup_done && refresh_counter == C_REF - 14'd1) begin
             refresh_counter <= 14'd0;
             pending_refresh <= 1'b1;
+        end
+
+        if (!pending_refresh) begin
+            refresh_defer <= 4'd0;
+        end else if (refresh_defer != 4'hF) begin
+            refresh_defer <= refresh_defer + 1'd1;
         end
 
         if (sdram_next_cmd == CMD_REF) begin
@@ -208,6 +215,8 @@ module memory_sdram (
 
         if (reset) begin
             bank_open <= 4'b0000;
+            bank_ras_valid <= 4'b0000;
+            for (int b = 0; b < 4; b++) bank_ras_counter[b] <= 3'd0;
         end
     end
 
@@ -253,7 +262,9 @@ module memory_sdram (
             end
 
             S_IDLE: begin
-                if (pending_refresh) begin
+                // A due refresh lets row hits go first for up to 15 cycles (a hit right after an ACT would otherwise wait
+                // out the whole precharge-all + refresh), never longer: refresh can't be starved.
+                if (pending_refresh && !(mem_bus.request && request_bank_hit && refresh_defer != 4'hF)) begin
                     if (bank_open == 4'b0000) begin
                         next_state = S_REFRESH;
                         sdram_next_cmd = CMD_REF;
