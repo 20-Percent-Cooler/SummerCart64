@@ -79,46 +79,15 @@ module memory_sdram (
 
     always_ff @(posedge clk) begin
         {sdram_cs, sdram_ras, sdram_cas, sdram_we} <= 4'(sdram_next_cmd);
-        {sdram_ba, sdram_a} <= 15'd0;
         sdram_dqm <= 2'b00;
         sdram_dq_input <= sdram_dq;
         sdram_dq_output <= mem_bus.wdata;
         sdram_dq_output_enable <= 1'b0;
 
-        case (sdram_next_cmd)
-            CMD_READ, CMD_WRITE: begin
-                {sdram_ba, sdram_a} <= {mem_bus.address[25:24], 3'b000, mem_bus.address[10:2], column_low};
-                sdram_dqm <= (sdram_next_cmd == CMD_WRITE) ? (~mem_bus.wmask) : 2'b00;
-                sdram_dq_output_enable <= (sdram_next_cmd == CMD_WRITE);
-            end
-
-            CMD_ACT: begin
-                {sdram_ba, sdram_a} <= mem_bus.address[25:11];
-            end
-
-            CMD_PRE: begin
-                {sdram_ba, sdram_a} <= {
-                    precharge_all ? 2'b00 : request_bank,   // [BA1:BA0] the bank to close (don't care for all)
-                    2'b00,          // [A12:A11] Don't care
-                    precharge_all,  // [A10] 1 = all banks, 0 = the bank in BA
-                    10'd0           // [A9:A0] Don't care
-                };
-            end
-
-            CMD_MRS: begin
-                {sdram_ba, sdram_a} <= {
-                    2'b00,          // [BA1:BA0] Reserved = 0
-                    3'b000,         // [A12:A10] Reserved = 0
-                    1'b0,           // [A9] Write Burst Mode = Programmed Burst Length
-                    2'b00,          // [A8:A7] Operating Mode = Standard Operation
-                    CAS_LATENCY,    // [A6:A4] Latency Mode = 2
-                    1'b0,           // [A3] Burst Type = Sequential
-                    3'b000          // [A2:A0] Burst Length = 1
-                };
-            end
-
-            default: begin end
-        endcase
+        if (sdram_next_cmd == CMD_WRITE) begin
+            sdram_dqm <= ~mem_bus.wmask;
+            sdram_dq_output_enable <= 1'b1;
+        end
     end
 
     assign sdram_dq = sdram_dq_output_enable ? sdram_dq_output : 16'hZZZZ;
@@ -130,7 +99,7 @@ module memory_sdram (
         request_bank_hit = bank_open[request_bank] && (bank_row[request_bank] == request_row);
     end
 
-    typedef enum bit [2:0] {
+    typedef enum bit [3:0] {
         S_POWERUP,
         S_INIT,
         S_IDLE,         // ready: any banks may be open
@@ -138,7 +107,8 @@ module memory_sdram (
         S_BUSY,
         S_PRECHARGE,
         S_REFRESH,
-        S_BURST         // sdram-burst: the READ of column +1 on the open row, right after the first; 2 acks
+        S_BURST,        // sdram-burst: the READ of column +1 on the open row, right after the first; 2 acks
+        S_PREALL        // sdram-burst v4: the refresh's precharge-all (its own state: A10 = 1 comes from a register)
     } e_state;
 
     e_state state /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
@@ -224,6 +194,33 @@ module memory_sdram (
         end
     end
 
+    always_ff @(posedge clk) begin
+        // sdram-burst v4: BA / A don't wait for the command decision (the bank-hit compare and the state machine): they
+        // only matter for ACT, READ / WRITE, PRE and MRS, and each of those is told apart by cheap, early signals.
+        //  - init (S_INIT): the MRS word; A10 = 1 except at the MRS step (the init PRE closes all banks)
+        //  - the request's bank closed: the row (only an ACT can follow)
+        //  - S_PREALL: A10 = 1 (the refresh's precharge-all)
+        //  - else: the column, A10 = 0 (READ / WRITE without auto precharge, PRE of the bank in BA)
+        if (state == S_INIT) begin
+            {sdram_ba, sdram_a} <= {
+                2'b00,          // [BA1:BA0] Reserved = 0
+                2'b00,          // [A12:A11] Reserved = 0
+                (wait_counter != INIT_MODE_REG),    // [A10] Reserved = 0 for MRS; 1 = all banks for the init PRE
+                1'b0,           // [A9] Write Burst Mode = Programmed Burst Length
+                2'b00,          // [A8:A7] Operating Mode = Standard Operation
+                CAS_LATENCY,    // [A6:A4] Latency Mode = 2
+                1'b0,           // [A3] Burst Type = Sequential
+                3'b000          // [A2:A0] Burst Length = 1
+            };
+        end else if (state == S_PREALL) begin
+            {sdram_ba, sdram_a} <= {2'b00, 2'b00, 1'b1, 10'd0};    // A10 = 1: all banks
+        end else if (!bank_open[request_bank]) begin
+            {sdram_ba, sdram_a} <= mem_bus.address[25:11];
+        end else begin
+            {sdram_ba, sdram_a} <= {mem_bus.address[25:24], 3'b000, mem_bus.address[10:2], column_low};
+        end
+    end
+
     logic [(CAS_LATENCY):0] read_cmd_ack_delay;
 
     always_ff @(posedge clk) begin
@@ -273,10 +270,8 @@ module memory_sdram (
                     if (bank_open == 4'b0000) begin
                         next_state = S_REFRESH;
                         sdram_next_cmd = CMD_REF;
-                    end else if ((bank_ras_valid | ~bank_open) == 4'b1111) begin
-                        next_state = S_PRECHARGE;
-                        sdram_next_cmd = CMD_PRE;
-                        precharge_all = 1'b1;
+                    end else begin
+                        next_state = S_PREALL;
                     end
                 end else if (mem_bus.request) begin
                     if (request_bank_hit) begin
@@ -312,6 +307,14 @@ module memory_sdram (
                 end
                 if (wait_counter == 5'd2 + 5'(CAS_LATENCY)) begin
                     next_state = S_IDLE;            // the 2nd word's ack is out this cycle (request drops with it)
+                end
+            end
+
+            S_PREALL: begin
+                if ((bank_ras_valid | ~bank_open) == 4'b1111) begin
+                    next_state = S_PRECHARGE;
+                    sdram_next_cmd = CMD_PRE;
+                    precharge_all = 1'b1;
                 end
             end
 
