@@ -33,6 +33,9 @@ PRESETS = {
 }
 
 HDR, SLOT0, STEP, SLOTS = 0x02000000, 0x02100000, 0x100000, 4
+# --banked (Cart Cinema 64 only, mode bit 12): slot i in SDRAM bank i, for the sdram-banks gateware (a row open per
+# bank: the USB writes into one slot and the N64's reads of another stop closing each other's rows)
+BANKED_SLOTS = [0x00C00000, 0x01C00000, 0x02100000, 0x03100000]
 AUD_RING, AUD_SIZE = 0x02010000, 0x40000      # 48 kHz stereo s16be ring; write position at HDR + 0x10
 
 
@@ -103,6 +106,11 @@ def main():
                          "luma coefficient, ~52 dB luma on Switch game video), M = 96 bytes (~42 dB), S = 64 (~37 dB); "
                          "lossy. The RSP decodes it (rsp_dct.S). 480i: a field over the profile's budget goes as the next "
                          "cheaper one (L -> M -> S)")
+    ap.add_argument("--hybrid", type=int, default=0, metavar="N",
+                    help="480i --dct: a field of at most N changed tiles (no half tiles) goes as plain YUV 4:2:2 (256 bytes a "
+                         "tile, lossless luma) instead of DCT: sharper in calm scenes, DCT keeps busy ones at 60 fps. 0: off")
+    ap.add_argument("--refine", type=int, default=1, choices=(0, 1),
+                    help="--hybrid: fill a YUV field's spare room (up to N tiles) with tiles still showing DCT content")
     ap.add_argument("--dither", type=int, default=1, choices=(0, 1),
                     help="16-bit 640-wide pictures: dither to 5 bits with the RDP's magic square and turn on the "
                          "N64 VI's de-dither filter, which rebuilds ~8-bit gradients from it (default 1)")
@@ -152,6 +160,9 @@ def main():
                          "instead of a patchwork for a field or two), paid back a quarter a field; quieter fields save "
                          "up to N. The long-run rate stays --max-tiles. For SD card recordings: the player reads 3 "
                          "records ahead")
+    ap.add_argument("--rsp-speed", type=float, default=1.0, metavar="X",
+                    help="480i --dct: the console's RSP is X times a stock N64's (M64 overclock 'Insane': 1.67): the "
+                         "per-field DCT tile budgets scale with it (at most a whole field)")
     ap.add_argument("--max-tiles-s", type=int, default=1200, metavar="N",
                     help="480i --dct M: a field over --max-tiles goes as profile S instead (softer, decodes faster), "
                          "up to N tiles (default 1200: all of them, no blocks left behind on a flash / cut); 0 = off")
@@ -183,9 +194,17 @@ def main():
     ap.add_argument("--anamorphic", action="store_true",
                     help="16:9 squeezed into the full 4:3 frame (as the N64's widescreen games do): no letterbox, "
                          "the TV / scaler stretches it back (GBS-C: Full aspect on a 16:9 output)")
+    ap.add_argument("--banked", action="store_true",
+                    help="Cart Cinema 64 + sdram-banks gateware: the 4 frame slots in the 4 SDRAM banks (faster on both consoles)")
+    ap.add_argument("--window", action="store_true",
+                    help="Cart Cinema 64 + sdram-banks gateware: the console reads the slots through the domain 2 window "
+                         "at 05/04/0D/02 (the ModRetro M64, whose cart bus is held at retail speed; use with --banked)")
     ap.add_argument("--record", metavar="FILE",
                     help="write the stream to FILE for SD card playback (sdrec.py) instead of sending it: no N64 "
                          "needed, runs as fast as the encoder")
+    ap.add_argument("--dump", metavar="FILE",
+                    help="tiles: per field sent or skipped, the source luma (uint8) and the record as sent, for offline "
+                         "picture-quality scoring (psnr.py)")
     ap.add_argument("--record-secs", type=float, default=0, help="--record: stop after this many seconds (0: the input's end)")
     ap.add_argument("--audio-hz", type=int, default=48011,
                     help="the rate the sound is resampled to: what the N64 really plays when set to 48 kHz (NTSC VI "
@@ -207,7 +226,7 @@ def main():
     if a.preset: print(f"Mac: preset {a.preset}: {PRESETS[a.preset]['_about']}", flush=True)
     if a.interlaced: a.wide = a.tiles = True
     # 480i budgets: what the N64 decodes + draws in a field (fused, per 1200 tiles: L 19.6 ms, M 17.9, S 16.6)
-    BUDGET = {"L": 880, "M": 1000, "S": 1200}
+    BUDGET = {k: min(1200, int(v * a.rsp_speed)) for k, v in {"L": 880, "M": 1000, "S": 1200}.items()}
     if a.max_tiles is None: a.max_tiles = BUDGET[a.dct] if (a.interlaced and a.dct) else 0
     if a.dct: a.yuv422 = True
     if a.fmv:
@@ -281,7 +300,7 @@ def main():
     DITH = MAGIC[(fy % 4)[:, None], (np.arange(w) % 4)[None, :]][..., None]
     if a.interlaced and a.dither_field1:   # the odd field gets the inverted square: screen-line pairs then average
         DITH[1::2] = 7 - DITH[1::2]          # flat, instead of both fields' rows lining up as a horizontal grid
-    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0) | (2048 if dith else 0)
+    mode = (1 if a.wide else 0) | (2 if ci8 else 0) | (4 if a.tiles else 0) | (8 if a.interlaced else 0) | (16 if a.rgb32 else 0) | (32 if a.rgb24 else 0) | (64 if a.yuv else 0) | (128 if a.yuv422 else 0) | (256 if a.dct else 0) | (512 if a.dct == "S" else 0) | (1024 if a.dct == "L" else 0) | (2048 if dith else 0) | (4096 if a.banked else 0) | (8192 if a.window else 0)
     src = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=60"] if a.input == "testsrc" else \
           (["-stream_loop", "-1"] if a.loop else []) + ["-i", a.input]
     # no -re: ffmpeg's own pacing stalled ~1 s every 2 s on a .mov and then delivered 60 frames at once; ffmpeg runs
@@ -306,6 +325,7 @@ def main():
         from sdrec import Recorder
         if not a.tiles: ap.error("--record needs a tiles mode (--interlaced, --rgb32, --yuv ...)")
         if a.loop and not a.record_secs: ap.error("--record --loop needs --record-secs")
+        if a.banked or a.window: ap.error("--record writes the card's own layout: no --banked / --window")
         c = Recorder(a.record, HDR, SLOT0, STEP, SLOTS, AUD_RING, AUD_SIZE, a.fps, film)
     else:
         c = SC64(a.port)
@@ -416,13 +436,15 @@ def main():
     TW, TH = 16, 8
     rows, cols = h // TH, w // TW
     mirror = [None, None]     # what the N64 has, per field (progressive: [0])
+    lossy = [None, None]      # --hybrid: tiles the N64 shows as DCT (or half / copied) content, per field
+    refine_pos = [0, 0]       # --hybrid: where the next refinement sweep starts, per field
     held = [np.zeros((rows, cols), np.int32), np.zeros((rows, cols), np.int32)]   # --max-tiles: times held back
     stale = [np.zeros((rows, cols), bool), np.zeros((rows, cols), bool)]          # --max-tiles: a key's tiles not sent yet
     bucket = [0]   # --burst: tiles saved (> 0) or borrowed (< 0) against --max-tiles
     cuts_n = [0]   # --burst: scene-cut fields that could borrow
     prev_src, prev_sd = [None, None], [0.0, 0.0]   # --burst: each field's last picture (green) and step, the cut test
     tiles_sent = 0
-    prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]; half_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
+    prof_s = [0]; prof_m = [0]; fast_n = [0]; copies_n = [0]; half_n = [0]; hyb_n = [0]; refine_n = [0]   # 480i fields sent as S / M; fields with a raised tolerance
     last_ack = [0x80000000]
 
     # phase lock (--lock): the N64 reports, per frame placed, how long it sat ready before its placement zone
@@ -469,7 +491,7 @@ def main():
             lk["seq"] = sseq
         return ack
 
-    def yuv_tiles(Tc, prof=None):
+    def yuv_tiles(Tc, prof=None, raw=False):
         """Tc: n x 8 x 16 RGBA8888 -> per tile Y (8 x 16 bytes), then chroma rows of 8 (U-128, V-128) int8 pairs:
         4 rows averaged over 2 x 2 pixels (4:2:0) or 8 rows over 2 x 1 (4:2:2). Full-range BT.601 (JPEG)."""
         R = ((Tc >> 24) & 255).astype(np.float32); G = ((Tc >> 16) & 255).astype(np.float32); B = ((Tc >> 8) & 255).astype(np.float32)
@@ -477,10 +499,10 @@ def main():
         U = (B - Y) / 1.772; V = (R - Y) / 1.402
         nt = len(Tc)
         if nt == 0: return b""
-        if a.dct:
+        if a.dct and not raw:
             U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
             return dct.encode(np.clip(np.rint(Y), 0, 255), np.clip(np.rint(U), -128, 127), np.clip(np.rint(V), -128, 127), prof or a.dct)
-        if a.yuv422: U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
+        if a.yuv422 or raw: U = U.reshape(nt, 8, 8, 2).mean(3); V = V.reshape(nt, 8, 8, 2).mean(3)
         else: U = U.reshape(nt, 4, 2, 8, 2).mean((2, 4)); V = V.reshape(nt, 4, 2, 8, 2).mean((2, 4))
         C = np.clip(np.rint(np.stack([U, V], -1)), -128, 127).astype(np.int8).reshape(nt, -1).view(np.uint8)
         Yb = np.clip(np.rint(Y), 0, 255).astype(np.uint8).reshape(nt, 128)
@@ -499,6 +521,14 @@ def main():
     def luma(img):
         b = img.view(np.uint8).reshape(img.shape + (4,)).astype(np.float32)   # little-endian u32: R in byte 3
         return 0.299 * b[..., 3] + 0.587 * b[..., 2] + 0.114 * b[..., 1]
+
+    dumpf = open(a.dump, "wb") if a.dump else None
+
+    def dump_field(f, field, v, fr):
+        y = np.clip(np.rint(luma(v)), 0, 255).astype(np.uint8)
+        f.write(struct.pack("<IIII", 0x46444D50, field, y.shape[0] << 16 | y.shape[1], len(fr) if fr is not None else 0xFFFFFFFF))
+        f.write(y.tobytes())
+        if fr is not None: f.write(fr)
 
     def find_copies(v, Mi, ch):
         """480i tile copy (pans): the global motion between this field and the N64's last picture of it (Mi), by
@@ -664,6 +694,25 @@ def main():
             ch = sel
         if lim: held[field][ch] = 0; stale[field][ch] = False
         if a.max_tiles and a.burst: bucket[0] = min(a.burst, bucket[0] + a.max_tiles - int(ch.sum()))
+        elig = bool(a.hybrid and a.interlaced and a.dct and not key and hg is None and ch.sum() <= a.hybrid)
+        if a.hybrid and (key or lossy[field] is None): lossy[field] = np.ones((rows, cols), bool)
+        if elig and a.refine:
+            # a YUV field's spare room re-sends tiles still showing DCT content (unchanged since: the mirror says
+            # they're right, but they carry the DCT's loss), losslessly; a sweep from where the last one stopped
+            ex = lossy[field] & ~ch
+            if cpy is not None: ex &= ~cpy[0]
+            k = a.hybrid - int(ch.sum())
+            if k > 0 and ex.any():
+                fl = np.flatnonzero(ex); tot = rows * cols
+                fl = fl[np.argsort((fl - refine_pos[field]) % tot, kind="stable")][:k]
+                ch = ch.copy(); ch.ravel()[fl] = True; refine_n[0] += len(fl)
+                refine_pos[field] = (int(fl[-1]) + 1) % tot
+        yuvf = elig and bool(ch.any())
+        if yuvf: hyb_n[0] += 1
+        if a.hybrid:
+            lossy[field][ch] = not yuvf
+            if cpy is not None: lossy[field][cpy[0]] = True
+            if hg is not None: lossy[field][np.repeat(np.repeat(hg, 2, 0), 2, 1)] = True
         idx = np.flatnonzero(ch).astype(">u2")
         Hs = None
         if hg is not None:   # half tiles last (top-left tile index | 0x8000, ascending), pixels 2 x 2 averaged
@@ -685,7 +734,8 @@ def main():
                 for i, (y0, x0) in enumerate(zip(gy, gx)):
                     mirror[field][y0 * 2 * TH:(y0 + 1) * 2 * TH, x0 * 2 * TW:(x0 + 1) * 2 * TW] = up[i]
         tiles_sent += n
-        if a.yuv: body = yuv_tiles(T[ch], prof) + (yuv_tiles(Hs, prof) if Hs is not None else b"")
+        if yuvf: body = yuv_tiles(T[ch], raw=True)
+        elif a.yuv: body = yuv_tiles(T[ch], prof) + (yuv_tiles(Hs, prof) if Hs is not None else b"")
         elif a.rgb24: body = np.ascontiguousarray(T[ch].astype(">u4").view(np.uint8).reshape(-1, 4)[:, :3]).tobytes()
         else: body = T[ch].astype(">u4" if a.rgb32 else ">u2").tobytes()
         cs = b""
@@ -697,7 +747,7 @@ def main():
             ent = np.zeros(len(o), dtype=[("t", ">u2"), ("dx", ">i2"), ("dy", ">i2"), ("z", ">u2")])
             ent["t"] = ys[o] * cols + xs[o]; ent["dx"] = dx; ent["dy"] = dy
             cs = struct.pack(">II", len(o), 0) + ent.tobytes()
-        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (16 if cs else 0) | ((hold - 1) << 5) | (tag << 8)) + cs + ib + body
+        return struct.pack(">II", n, (1 if key else 0) | (field << 1) | ((3 << 2) if yuvf else (1 << 2) if prof == "S" and a.dct != "S" else (2 << 2) if prof == "M" and a.dct == "L" else 0) | (16 if cs else 0) | ((hold - 1) << 5) | (tag << 8)) + cs + ib + body
 
     if a.tiles:
         c.cmd("C", 1, 1)                                        # ROM_WRITE_ENABLE: the N64 writes its ACK
@@ -790,10 +840,12 @@ def main():
                 field = par
                 v = np.ascontiguousarray(item[field::2]); tag = take_echo(v)
                 fr = tiles_frame(v, seq, field, tag, hold)
+                if dumpf: dump_field(dumpf, field, v, fr)
             else:
                 if a.tiles:
                     v = item.copy(); tag = take_echo(v)
                     fr = tiles_frame(v, seq, 0, tag, hold)
+                    if dumpf: dump_field(dumpf, 0, v, fr)
                 else:
                     fr = item
             tq = time.perf_counter(); prof["tiles"] += tq - tp; pmax["tiles"] = max(pmax["tiles"], tq - tp); tp = tq
@@ -813,7 +865,7 @@ def main():
                 if time.perf_counter() - ping_t[0] > 0.5:   # a latency probe twice a second, in the same round trip
                     ping_n[0] += 1; ping_t[0] = time.perf_counter(); ping_sent[ping_n[0]] = ping_t[0]
                     pw = [(HDR + 0x30, struct.pack(">I", ping_n[0]))]
-                c.write_many(pw + aud + [(SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
+                c.write_many(pw + aud + [(BANKED_SLOTS[seq % SLOTS] if a.banked else SLOT0 + (seq % SLOTS) * STEP, fr),   # the probe first: not behind the frame
                                          (HDR, b"STRM" + struct.pack(">IIII", seq, mode, hdr_ahead, awr))])
                 next_par ^= 1
             tq = time.perf_counter(); prof["usb"] += tq - tp; pmax["usb"] = max(pmax["usb"], tq - tp); tp = tq
@@ -834,7 +886,7 @@ def main():
                 raise SystemExit(1)     # run.sh starts a fresh process
         n += 1
         if time.time() - t0 >= 5:
-            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}, half {half_n[0]}" if a.interlaced and a.dct in ("L", "M") else "") + (f", scene cuts {cuts_n[0]}" if a.burst else "") if a.tiles else ""
+            extra = f", tiles {100 * tiles_sent / max(1, (n - skipped) * rows * cols):.0f} %, skipped {skipped}, dropped {dropped[0]}" + (f", as M {prof_m[0]} S {prof_s[0]}, raised tol {fast_n[0]}, copies {copies_n[0]}, half {half_n[0]}" + (f", yuv fields {hyb_n[0]} (refined tiles {refine_n[0]})" if a.hybrid else "") if a.interlaced and a.dct in ("L", "M") else "") + (f", scene cuts {cuts_n[0]}" if a.burst else "") if a.tiles else ""
             print(f"Mac: {n / (time.time() - t0):.1f} fps sent{extra} | ms/frame " +
                   " ".join(f"{k} {1000 * v / max(1, n):.1f}" for k, v in prof.items()), flush=True)
             if lk["sl"]:
@@ -867,7 +919,7 @@ def main():
                   f"{1000 * pmax['late']:.1f}, > 4 ms {pmax['n_late']}", flush=True)
             for k in pmax: pmax[k] = 0
             for k in prof: prof[k] = 0.0
-            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0; half_n[0] = 0
+            tiles_sent = 0; skipped = 0; dropped[0] = 0; prof_s[0] = 0; prof_m[0] = 0; fast_n[0] = 0; copies_n[0] = 0; half_n[0] = 0; hyb_n[0] = 0; refine_n[0] = 0
             n, t0 = 0, time.time()
     if a.record:
         ff.kill()

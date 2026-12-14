@@ -62,8 +62,17 @@ module memory_sdram (
     logic [15:0] sdram_dq_output;
     logic sdram_dq_output_enable;
 
-    logic [14:0] current_active_bank_row;
-    logic request_in_current_active_bank_row;
+    // sdram-banks: each of the 4 banks keeps its own row open (was: one row for the whole chip, closed with a
+    // precharge-all on every switch), so the N64's PI reads and the USB / SD writes in different banks stop closing
+    // each other's rows. Bank = address[25:24] (16 MiB each), row = address[23:11], column = address[10:1].
+    logic [1:0] request_bank;
+    logic [12:0] request_row;
+    logic [3:0] bank_open /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
+    logic [12:0] bank_row [4];
+    logic [2:0] bank_ras_counter [4];
+    logic [3:0] bank_ras_valid;     // tRAS met since the bank's ACT: it may be precharged
+    logic request_bank_hit;         // the request's bank is open on the request's row
+    logic precharge_all;            // CMD_PRE closes every bank (refresh) instead of the request's bank
 
     always_ff @(posedge clk) begin
         {sdram_cs, sdram_ras, sdram_cas, sdram_we} <= 4'(sdram_next_cmd);
@@ -82,14 +91,13 @@ module memory_sdram (
 
             CMD_ACT: begin
                 {sdram_ba, sdram_a} <= mem_bus.address[25:11];
-                current_active_bank_row <= mem_bus.address[25:11];
             end
 
             CMD_PRE: begin
                 {sdram_ba, sdram_a} <= {
-                    2'b00,          // [BA1:BA0] Don't care
+                    precharge_all ? 2'b00 : request_bank,   // [BA1:BA0] the bank to close (don't care for all)
                     2'b00,          // [A12:A11] Don't care
-                    1'b1,           // [A10] Precharge all banks
+                    precharge_all,  // [A10] 1 = all banks, 0 = the bank in BA
                     10'd0           // [A9:A0] Don't care
                 };
             end
@@ -114,21 +122,22 @@ module memory_sdram (
 
     always_comb begin
         mem_bus.rdata = sdram_dq_input;
-        request_in_current_active_bank_row = mem_bus.address[25:11] == current_active_bank_row;
+        request_bank = mem_bus.address[25:24];
+        request_row = mem_bus.address[23:11];
+        request_bank_hit = bank_open[request_bank] && (bank_row[request_bank] == request_row);
     end
 
     typedef enum bit [2:0] {
         S_POWERUP,
         S_INIT,
-        S_IDLE,
+        S_IDLE,         // ready: any banks may be open
         S_ACTIVATING,
-        S_ACTIVE,
         S_BUSY,
         S_PRECHARGE,
         S_REFRESH
     } e_state;
 
-    e_state state;
+    e_state state /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
     e_state next_state;
 
     always_ff @(posedge clk) begin
@@ -141,10 +150,9 @@ module memory_sdram (
 
     logic [13:0] refresh_counter;
     logic [4:0] wait_counter;
-    logic [2:0] precharge_counter;
     logic powerup_done;
-    logic pending_refresh;
-    logic precharge_valid;
+    logic pending_refresh /* synthesis syn_allow_retiming = 0 syn_preserve = 1 */;
+    logic [3:0] refresh_defer;     // cycles the pending refresh has waited for row hits (at most 15)
 
     always_ff @(posedge clk) begin
         refresh_counter <= refresh_counter + 1'd1;
@@ -157,6 +165,12 @@ module memory_sdram (
         if (powerup_done && refresh_counter == C_REF - 14'd1) begin
             refresh_counter <= 14'd0;
             pending_refresh <= 1'b1;
+        end
+
+        if (!pending_refresh) begin
+            refresh_defer <= 4'd0;
+        end else if (refresh_defer != 4'hF) begin
+            refresh_defer <= refresh_defer + 1'd1;
         end
 
         if (sdram_next_cmd == CMD_REF) begin
@@ -175,15 +189,34 @@ module memory_sdram (
             wait_counter <= 5'd0;
         end
 
-        precharge_counter <= precharge_counter + 1'd1;
-
-        if (precharge_counter >= C_RAS - 2'd2) begin
-            precharge_valid <= 1'b1;
+        for (int b = 0; b < 4; b++) begin
+            if (bank_ras_counter[b] != 3'd7) begin
+                bank_ras_counter[b] <= bank_ras_counter[b] + 1'd1;
+            end
+            if (bank_ras_counter[b] >= C_RAS - 2'd2) begin
+                bank_ras_valid[b] <= 1'b1;
+            end
         end
 
         if (sdram_next_cmd == CMD_ACT) begin
-            precharge_counter <= 3'd0;
-            precharge_valid <= 1'b0;
+            bank_open[request_bank] <= 1'b1;
+            bank_row[request_bank] <= request_row;
+            bank_ras_counter[request_bank] <= 3'd0;
+            bank_ras_valid[request_bank] <= 1'b0;
+        end
+
+        if (sdram_next_cmd == CMD_PRE) begin
+            if (precharge_all) begin
+                bank_open <= 4'b0000;
+            end else begin
+                bank_open[request_bank] <= 1'b0;
+            end
+        end
+
+        if (reset) begin
+            bank_open <= 4'b0000;
+            bank_ras_valid <= 4'b0000;
+            for (int b = 0; b < 4; b++) bank_ras_counter[b] <= 3'd0;
         end
     end
 
@@ -202,6 +235,7 @@ module memory_sdram (
     always_comb begin
         sdram_next_cmd = CMD_NOP;
         next_state = state;
+        precharge_all = 1'b0;
 
         case (state)
             S_POWERUP: begin
@@ -214,6 +248,7 @@ module memory_sdram (
             S_INIT: begin
                 if (wait_counter == INIT_PRECHARGE) begin
                     sdram_next_cmd = CMD_PRE;
+                    precharge_all = 1'b1;
                 end
                 if (wait_counter == INIT_REFRESH_1 || wait_counter == INIT_REFRESH_2) begin
                     sdram_next_cmd = CMD_REF;
@@ -227,39 +262,42 @@ module memory_sdram (
             end
 
             S_IDLE: begin
-                if (pending_refresh) begin
-                    next_state = S_REFRESH;
-                    sdram_next_cmd = CMD_REF;
+                // A due refresh lets row hits go first for up to 15 cycles (a hit right after an ACT would otherwise wait
+                // out the whole precharge-all + refresh), never longer: refresh can't be starved.
+                if (pending_refresh && !(mem_bus.request && request_bank_hit && refresh_defer != 4'hF)) begin
+                    if (bank_open == 4'b0000) begin
+                        next_state = S_REFRESH;
+                        sdram_next_cmd = CMD_REF;
+                    end else if ((bank_ras_valid | ~bank_open) == 4'b1111) begin
+                        next_state = S_PRECHARGE;
+                        sdram_next_cmd = CMD_PRE;
+                        precharge_all = 1'b1;
+                    end
                 end else if (mem_bus.request) begin
-                    next_state = S_ACTIVATING;
-                    sdram_next_cmd = CMD_ACT;
+                    if (request_bank_hit) begin
+                        next_state = S_BUSY;
+                        sdram_next_cmd = mem_bus.write ? CMD_WRITE : CMD_READ;
+                    end else if (bank_open[request_bank]) begin
+                        if (bank_ras_valid[request_bank]) begin
+                            next_state = S_PRECHARGE;
+                            sdram_next_cmd = CMD_PRE;
+                        end
+                    end else begin
+                        next_state = S_ACTIVATING;
+                        sdram_next_cmd = CMD_ACT;
+                    end
                 end
             end
 
             S_ACTIVATING: begin
                 if (wait_counter == C_RCD - 5'd2) begin
-                    next_state = S_ACTIVE;
-                end
-            end
-
-            S_ACTIVE: begin
-                if (pending_refresh && precharge_valid) begin
-                    next_state = S_PRECHARGE;
-                    sdram_next_cmd = CMD_PRE;
-                end else if (mem_bus.request) begin
-                    if (request_in_current_active_bank_row) begin
-                        next_state = S_BUSY;
-                        sdram_next_cmd = mem_bus.write ? CMD_WRITE : CMD_READ;
-                    end else if (precharge_valid) begin
-                        next_state = S_PRECHARGE;
-                        sdram_next_cmd = CMD_PRE;
-                    end
+                    next_state = S_IDLE;
                 end
             end
 
             S_BUSY: begin
                 if (mem_bus.ack) begin
-                    next_state = S_ACTIVE;
+                    next_state = S_IDLE;
                 end
             end
 

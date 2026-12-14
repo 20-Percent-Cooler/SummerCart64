@@ -415,9 +415,16 @@ void dd_process (void) {
         p.sector_info.full = fpga_reg_get(REG_DD_SECTOR_INFO);
         p.starting_block = (p.sector_info.sector_num == (p.sector_info.sectors_in_block + 1));
     } else if (p.bm_running) {
+        // Read mode: the N64 reads ASIC_STATUS (latched as BM_ACK) at the start of its interrupt handler, before the
+        // sector DMA whose end sets BM_PENDING. An ack seen together with a pending is that same interrupt's: stale.
+        // It used to be counted (one more gap-sector step) only when both landed in the same poll, so the number of
+        // interrupts before C2 depended on poll timing (4 instead of 3 = libultra LEO_ERROR_24). Now always dropped.
+        bool ack_stale = false;
         if (scr & DD_SCR_BM_PENDING) {
             scr |= DD_SCR_BM_CLEAR;
             if (p.transfer_mode) {
+                scr |= DD_SCR_BM_ACK_CLEAR;
+                ack_stale = true;
                 if (p.current_sector < (p.sector_info.sectors_in_block - 4)) {
                     p.state = STATE_SECTOR_READ;
                 } else if (p.current_sector == (p.sector_info.sectors_in_block - 4)) {
@@ -434,14 +441,15 @@ void dd_process (void) {
                 }
             }
         }
-        if (scr & DD_SCR_BM_ACK) {
+        if ((scr & DD_SCR_BM_ACK) && !ack_stale) {
             scr |= DD_SCR_BM_ACK_CLEAR;
             if (p.transfer_mode) {
+                // after the last data sector's pending (one gap interrupt): 2 more gap interrupts, then C2
                 if ((p.current_sector <= (p.sector_info.sectors_in_block - 4))) {
-                } else if (p.current_sector < p.sector_info.sectors_in_block) {
+                } else if (p.current_sector < (p.sector_info.sectors_in_block - 1)) {
                     p.current_sector += 1;
                     scr |= DD_SCR_BM_READY;
-                } else if (p.current_sector == p.sector_info.sectors_in_block) {
+                } else if (p.current_sector == (p.sector_info.sectors_in_block - 1)) {
                     p.current_sector += 1;
                     scr |= DD_SCR_BM_TRANSFER_C2 | DD_SCR_BM_READY;
                 }
